@@ -43,6 +43,7 @@ const SHARE_MARKER_FILE: &str = ".deltadrop-share";
 const STREAM_BUF_CAP: usize = 8 * 1024 * 1024;
 const LOCK_RETRY_DELAYS_MS: &[u64] = &[50, 150, 300];
 const LOCK_REQUEUE_DELAY: Duration = Duration::from_secs(3);
+const WATCHER_SYNC_COOLDOWN: Duration = Duration::from_secs(2);
 const TOMBSTONE_PRUNE_AGE_MS: i64 = 30 * 24 * 3600 * 1000;
 const SYNC_CANCELLED_SENTINEL: &str = "__DELTADROP_SYNC_CANCELLED__";
 
@@ -411,6 +412,7 @@ struct SyncWorker {
     dirty_shares: HashSet<String>,
     retry_shares: HashMap<String, Instant>,
     self_write_until: HashMap<String, Instant>,
+    last_sync_finished: HashMap<String, Instant>,
     remote_records: HashMap<String, ShareRecord>,
     remote_manifests: HashMap<String, ShareManifest>,
     last_poll: Instant,
@@ -474,6 +476,7 @@ impl SyncWorker {
             dirty_shares: HashSet::new(),
             retry_shares: HashMap::new(),
             self_write_until: HashMap::new(),
+            last_sync_finished: HashMap::new(),
             remote_records: HashMap::new(),
             remote_manifests: HashMap::new(),
             last_poll: Instant::now() - Duration::from_secs(60),
@@ -1386,9 +1389,21 @@ impl SyncWorker {
                                     s.push_activity(format!("WebSocket auth error: {message}"), true);
                                 });
                             }
-                            WsServerMsg::ShareUpdated { share_id, .. } => {
-                                if self.config.shares.iter().any(|b| b.share_id == share_id) {
-                                    self.dirty_shares.insert(share_id);
+                            WsServerMsg::ShareUpdated {
+                                share_id,
+                                version,
+                                writer_device_id,
+                            } => {
+                                if writer_device_id == self.config.device_id {
+                                    // Echo of our own manifest push.
+                                } else if self.config.shares.iter().any(|b| b.share_id == share_id) {
+                                    let local_ver = self
+                                        .db
+                                        .get_synced_version(&share_id)
+                                        .unwrap_or(0);
+                                    if version > local_ver {
+                                        self.dirty_shares.insert(share_id);
+                                    }
                                 } else {
                                     self.refresh_remote_state();
                                 }
@@ -1461,6 +1476,20 @@ impl SyncWorker {
                             .map(|f| f.should_sync(&rel_str, is_dir))
                             .unwrap_or(true);
                         if should_sync {
+                            if let Some(finished) = self.last_sync_finished.get(&b.share_id) {
+                                let next_allowed = *finished + WATCHER_SYNC_COOLDOWN;
+                                if next_allowed > now {
+                                    self.retry_shares
+                                        .entry(b.share_id.clone())
+                                        .and_modify(|t| {
+                                            if *t > next_allowed {
+                                                *t = next_allowed;
+                                            }
+                                        })
+                                        .or_insert(next_allowed);
+                                    continue;
+                                }
+                            }
                             self.dirty_shares.insert(b.share_id.clone());
                         }
                     }
@@ -1768,11 +1797,18 @@ impl SyncWorker {
             &progress_cb,
         );
 
-        // Only suppress file-watcher echoes if we actually wrote files locally.
-        if res.as_ref().is_ok_and(|o| o.downloaded_files > 0) {
+        let finished_at = Instant::now();
+        self.last_sync_finished
+            .insert(share_id.to_string(), finished_at);
+
+        // Suppress delayed file-watcher echoes from downloaded files or baseline/marker writes.
+        if res
+            .as_ref()
+            .is_ok_and(|o| o.downloaded_files > 0 || o.uploaded_files > 0)
+        {
             self.self_write_until.insert(
                 share_id.to_string(),
-                Instant::now() + Duration::from_millis(800),
+                finished_at + Duration::from_millis(1200),
             );
         }
 
@@ -2032,6 +2068,14 @@ fn is_file_lock_error(err: &std::io::Error) -> bool {
     false
 }
 
+fn is_transient_file_error(err: &std::io::Error) -> bool {
+    is_file_lock_error(err)
+        || matches!(
+            err.kind(),
+            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::NotFound
+        )
+}
+
 fn retry_on_lock<T, F: FnMut() -> std::io::Result<T>>(mut op: F) -> std::io::Result<T> {
     let mut last_err = None;
     for (attempt, &delay_ms) in std::iter::once(&0)
@@ -2175,9 +2219,22 @@ fn scan_dir_rec(
     locked_files: &mut HashSet<String>,
 ) -> anyhow::Result<bool> {
     let mut has_synced_content = false;
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let ft = entry.file_type()?;
+    let rd = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    for entry in rd {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let ft = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
         if ft.is_symlink() {
             continue;
         }
@@ -2211,6 +2268,7 @@ fn scan_dir_rec(
             }
             let meta = match retry_on_lock(|| entry.metadata()) {
                 Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) if is_file_lock_error(&e) => {
                     locked_files.insert(rel);
                     has_synced_content = true;
@@ -2234,7 +2292,8 @@ fn scan_dir_rec(
                 }
                 _ => match retry_on_lock(|| hash_file_blake3(&path)) {
                     Ok(h) => h,
-                    Err(e) if is_file_lock_error(&e) => {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) if is_transient_file_error(&e) => {
                         locked_files.insert(rel);
                         has_synced_content = true;
                         continue;
@@ -2830,7 +2889,7 @@ where
                 let full = binding.local_path.join(rel);
                 let streamed = match retry_on_lock(|| stream_chunk_file(&full, vault_key)) {
                     Ok(s) => s,
-                    Err(e) if is_file_lock_error(&e) => {
+                    Err(e) if is_transient_file_error(&e) => {
                         skipped_locked.insert(rel.clone());
                         if let Some(r) = remote_map.get(rel) {
                             merged_files.insert(rel.clone(), r.clone());
@@ -2910,7 +2969,7 @@ where
                             let (ref path, offset, len) = chunk_locations[cid];
                             let plain = match retry_on_lock(|| read_chunk_from_file(path, offset, len)) {
                                 Ok(p) => p,
-                                Err(e) if is_file_lock_error(&e) => {
+                                Err(e) if is_transient_file_error(&e) => {
                                     if let Ok(mut lc) = locked_cids.lock() {
                                         lc.push(cid.clone());
                                     }
@@ -3076,17 +3135,25 @@ where
             },
         );
         let _ = ensure_share_marker(&binding.local_path, &binding.share_id);
-        let _ = save_in_folder_baseline(
-            &binding.local_path,
-            &SharedBaselineFile {
-                share_id: binding.share_id.clone(),
-                synced_version: saved_version,
-                last_sync_ms: now,
-                entries: new_baseline,
-                empty_dirs: empty_dirs_vec,
-                ignore_patterns: binding.ignore_patterns.clone(),
-            },
-        );
+        let baseline_changed = need_push_manifest
+            || total_uploaded_files > 0
+            || total_downloaded_files > 0
+            || !to_delete_local.is_empty()
+            || saved_version != synced_version
+            || in_folder.is_none();
+        if baseline_changed {
+            let _ = save_in_folder_baseline(
+                &binding.local_path,
+                &SharedBaselineFile {
+                    share_id: binding.share_id.clone(),
+                    synced_version: saved_version,
+                    last_sync_ms: now,
+                    entries: new_baseline,
+                    empty_dirs: empty_dirs_vec,
+                    ignore_patterns: binding.ignore_patterns.clone(),
+                },
+            );
+        }
 
         return Ok(ShareSyncOutcome {
             version: final_version,
