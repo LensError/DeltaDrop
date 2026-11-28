@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -44,6 +44,7 @@ const STREAM_BUF_CAP: usize = 8 * 1024 * 1024;
 const LOCK_RETRY_DELAYS_MS: &[u64] = &[50, 150, 300];
 const LOCK_REQUEUE_DELAY: Duration = Duration::from_secs(3);
 const TOMBSTONE_PRUNE_AGE_MS: i64 = 30 * 24 * 3600 * 1000;
+const SYNC_CANCELLED_SENTINEL: &str = "__DELTADROP_SYNC_CANCELLED__";
 
 #[derive(Debug, Clone)]
 pub struct DecryptedDeviceInfo {
@@ -273,6 +274,7 @@ pub enum SyncCommand {
     ClearError,
     ClearNotice,
     ClearActivity,
+    ClearRelayCache,
     CheckUpdates,
     InstallUpdate,
     Shutdown,
@@ -283,10 +285,22 @@ pub struct SyncHandle {
     tx: mpsc::Sender<SyncCommand>,
     snapshot: Arc<RwLock<UiSnapshot>>,
     waker: Arc<Mutex<Option<Waker>>>,
+    cancel_sync: Arc<AtomicBool>,
 }
 
 impl SyncHandle {
     pub fn send(&self, cmd: SyncCommand) {
+        if matches!(
+            cmd,
+            SyncCommand::UpdateShareIgnore { .. }
+                | SyncCommand::ToggleSharePause(_)
+                | SyncCommand::ToggleGlobalPause
+                | SyncCommand::UnlinkLocalShare(_)
+                | SyncCommand::DeleteRemoteShare(_)
+                | SyncCommand::Shutdown
+        ) {
+            self.cancel_sync.store(true, Ordering::Relaxed);
+        }
         let _ = self.tx.send(cmd);
     }
 
@@ -311,15 +325,23 @@ pub fn spawn_sync_engine(
 ) -> SyncHandle {
     let snapshot = Arc::new(RwLock::new(UiSnapshot::from_config(&config)));
     let waker: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
+    let cancel_sync = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel();
 
     let snap_clone = snapshot.clone();
     let waker_clone = waker.clone();
+    let cancel_clone = cancel_sync.clone();
     std::thread::Builder::new()
         .name("deltadrop-sync".to_string())
         .spawn(move || {
-            let mut worker =
-                SyncWorker::new(config, config_path, snap_clone, waker_clone, restarted);
+            let mut worker = SyncWorker::new(
+                config,
+                config_path,
+                snap_clone,
+                waker_clone,
+                cancel_clone,
+                restarted,
+            );
             worker.run(rx);
         })
         .expect("failed to spawn deltadrop-sync thread");
@@ -328,6 +350,7 @@ pub fn spawn_sync_engine(
         tx,
         snapshot,
         waker,
+        cancel_sync,
     }
 }
 
@@ -376,6 +399,7 @@ struct SyncWorker {
     auto_update_triggered: bool,
     snapshot: Arc<RwLock<UiSnapshot>>,
     waker: Arc<Mutex<Option<Waker>>>,
+    cancel_sync: Arc<AtomicBool>,
     ws: Option<WsClient>,
     last_ws_attempt: Instant,
     ws_backoff_secs: u64,
@@ -400,6 +424,7 @@ impl SyncWorker {
         config_path: PathBuf,
         snapshot: Arc<RwLock<UiSnapshot>>,
         waker: Arc<Mutex<Option<Waker>>>,
+        cancel_sync: Arc<AtomicBool>,
         restarted: bool,
     ) -> Self {
         let db_path = config.manifest_db_path.clone().unwrap_or_else(|| {
@@ -437,6 +462,7 @@ impl SyncWorker {
             auto_update_triggered: false,
             snapshot,
             waker,
+            cancel_sync,
             ws: None,
             last_ws_attempt: Instant::now() - Duration::from_secs(60),
             ws_backoff_secs: 3,
@@ -1215,6 +1241,27 @@ impl SyncWorker {
             SyncCommand::ClearActivity => {
                 self.update_snapshot(|s| s.activity.clear());
             }
+            SyncCommand::ClearRelayCache => {
+                let client = self.relay_client();
+                match client.clear_cache() {
+                    Ok(()) => {
+                        let cache = client.fetch_cache_status().ok().map(|(c, _)| c);
+                        self.update_snapshot(|s| {
+                            if let Some(c) = cache {
+                                s.cache_status = Some(c);
+                            }
+                            s.last_error = None;
+                            s.last_notice = Some("Relay cache cleared".to_string());
+                            s.push_activity("Cleared relay chunk cache", false);
+                        });
+                    }
+                    Err(e) => {
+                        self.update_snapshot(|s| {
+                            s.last_error = Some(e.to_string());
+                        });
+                    }
+                }
+            }
             SyncCommand::CheckUpdates => self.spawn_update_check(),
             SyncCommand::InstallUpdate => {
                 let current = self.snapshot.read().ok().map(|s| s.update_status.clone());
@@ -1707,6 +1754,7 @@ impl SyncWorker {
             }
         };
 
+        self.cancel_sync.store(false, Ordering::Relaxed);
         let res = sync_share_once(
             &client,
             &mut self.db,
@@ -1716,6 +1764,7 @@ impl SyncWorker {
             &mut binding,
             Some(&up_counter),
             Some(&down_counter),
+            Some(&self.cancel_sync),
             &progress_cb,
         );
 
@@ -1811,6 +1860,18 @@ impl SyncWorker {
                 self.refresh_conflicts_snapshot();
             }
             Err(e) => {
+                if e.to_string().contains(SYNC_CANCELLED_SENTINEL) {
+                    self.update_snapshot(|s| {
+                        s.syncing_now = false;
+                        if let Some(sh) = s.shares.iter_mut().find(|x| x.share_id == share_id) {
+                            sh.state = ShareSyncState::Idle;
+                            sh.status_detail = "Interrupted - applying changes...".to_string();
+                            sh.transferred_bytes = 0;
+                            sh.transfer_total_bytes = 0;
+                        }
+                    });
+                    return;
+                }
                 if is_unauthorized_error(&e) {
                     self.handle_unauthorized();
                     return;
@@ -2248,11 +2309,13 @@ pub fn sync_share_once<F>(
     binding: &mut LocalShareBinding,
     upload_counter: Option<&Arc<AtomicU64>>,
     download_counter: Option<&Arc<AtomicU64>>,
+    cancel_flag: Option<&Arc<AtomicBool>>,
     on_progress: &F,
 ) -> anyhow::Result<ShareSyncOutcome>
 where
     F: Fn(&str, u64, u64) + Sync,
 {
+    let is_cancelled = || cancel_flag.is_some_and(|c| c.load(Ordering::Relaxed));
     let db_version = db.get_synced_version(&binding.share_id)?;
     if db_version > 0 {
         let marker_path = binding.local_path.join(SHARE_MARKER_FILE);
@@ -2541,6 +2604,9 @@ where
                         let worker_count = CHUNK_WORKERS.min(batch.len().max(1));
                         for _ in 0..worker_count {
                             s.spawn(|| loop {
+                                if is_cancelled() {
+                                    break;
+                                }
                                 let idx = next_idx.fetch_add(1, Ordering::Relaxed) as usize;
                                 if idx >= batch.len() {
                                     break;
@@ -2598,6 +2664,11 @@ where
                         }
                     });
 
+                    if is_cancelled() {
+                        drop(f);
+                        let _ = fs::remove_file(&tmp_path);
+                        anyhow::bail!(SYNC_CANCELLED_SENTINEL);
+                    }
                     if let Some(err) = first_err.into_inner().unwrap_or(None) {
                         drop(f);
                         let _ = fs::remove_file(&tmp_path);
@@ -2751,7 +2822,11 @@ where
             let mut cid_to_rels: HashMap<String, Vec<String>> = HashMap::new();
             let mut staged_uploads: Vec<String> = Vec::new();
 
+            let mut chunked_bytes: u64 = 0;
             for rel in &to_upload {
+                if is_cancelled() {
+                    anyhow::bail!(SYNC_CANCELLED_SENTINEL);
+                }
                 let full = binding.local_path.join(rel);
                 let streamed = match retry_on_lock(|| stream_chunk_file(&full, vault_key)) {
                     Ok(s) => s,
@@ -2764,6 +2839,8 @@ where
                     }
                     Err(e) => return Err(e.into()),
                 };
+                chunked_bytes = chunked_bytes.saturating_add(streamed.size);
+                on_progress("Chunking local changes...", chunked_bytes, total_up_bytes);
                 let meta = local_files.get(rel).cloned().unwrap_or(LocalFileMeta {
                     size: streamed.size,
                     mtime_ms: now_ms(),
@@ -2822,6 +2899,9 @@ where
                     let worker_count = CHUNK_WORKERS.min(missing_on_relay.len().max(1));
                     for _ in 0..worker_count {
                         s.spawn(|| loop {
+                            if is_cancelled() {
+                                break;
+                            }
                             let idx = next_idx.fetch_add(1, Ordering::Relaxed) as usize;
                             if idx >= missing_on_relay.len() {
                                 break;
@@ -2877,6 +2957,9 @@ where
                     }
                 });
 
+                if is_cancelled() {
+                    anyhow::bail!(SYNC_CANCELLED_SENTINEL);
+                }
                 if let Some(err) = first_err.into_inner().unwrap_or(None) {
                     return Err(err);
                 }
@@ -3133,6 +3216,7 @@ mod tests {
             &mut host_binding,
             None,
             None,
+            None,
             &noop,
         )
         .unwrap();
@@ -3162,6 +3246,7 @@ mod tests {
             &laptop_auth.user_id,
             "laptop-pc",
             &mut laptop_binding,
+            None,
             None,
             None,
             &noop,
@@ -3197,6 +3282,7 @@ mod tests {
             &mut laptop_binding,
             None,
             None,
+            None,
             &noop,
         )
         .unwrap();
@@ -3211,6 +3297,7 @@ mod tests {
             &host_auth.user_id,
             "host-pc",
             &mut host_binding,
+            None,
             None,
             None,
             &noop,
@@ -3265,17 +3352,17 @@ mod tests {
         let mut db_b = LocalStateDb::open(&dir_b.path().join("b.db")).unwrap();
         let noop = |_: &str, _: u64, _: u64| {};
 
-        sync_share_once(&host_client, &mut db_a, &host_auth.vault_key, &host_auth.user_id, "host-pc", &mut bind_a, None, None, &noop).unwrap();
-        sync_share_once(&laptop_client, &mut db_b, &laptop_auth.vault_key, &laptop_auth.user_id, "laptop-pc", &mut bind_b, None, None, &noop).unwrap();
+        sync_share_once(&host_client, &mut db_a, &host_auth.vault_key, &host_auth.user_id, "host-pc", &mut bind_a, None, None, None, &noop).unwrap();
+        sync_share_once(&laptop_client, &mut db_b, &laptop_auth.vault_key, &laptop_auth.user_id, "laptop-pc", &mut bind_b, None, None, None, &noop).unwrap();
 
         // Both edit offline with different content
         fs::write(folder_a.join("todo.txt"), "host-edit-v2").unwrap();
         fs::write(folder_b.join("todo.txt"), "laptop-edit-v2").unwrap();
 
         // Host pushes first
-        sync_share_once(&host_client, &mut db_a, &host_auth.vault_key, &host_auth.user_id, "host-pc", &mut bind_a, None, None, &noop).unwrap();
+        sync_share_once(&host_client, &mut db_a, &host_auth.vault_key, &host_auth.user_id, "host-pc", &mut bind_a, None, None, None, &noop).unwrap();
         // Laptop syncs second -> detects conflict, backs up laptop-edit-v2, pulls host-edit-v2
-        let out_b = sync_share_once(&laptop_client, &mut db_b, &laptop_auth.vault_key, &laptop_auth.user_id, "laptop-pc", &mut bind_b, None, None, &noop).unwrap();
+        let out_b = sync_share_once(&laptop_client, &mut db_b, &laptop_auth.vault_key, &laptop_auth.user_id, "laptop-pc", &mut bind_b, None, None, None, &noop).unwrap();
         assert_eq!(out_b.conflicts_created, 1);
         assert_eq!(fs::read_to_string(folder_b.join("todo.txt")).unwrap(), "host-edit-v2");
 
@@ -3320,6 +3407,7 @@ mod tests {
             &mut binding,
             None,
             None,
+            None,
             &noop,
         )
         .unwrap();
@@ -3337,6 +3425,7 @@ mod tests {
             &auth.user_id,
             "pc-1",
             &mut binding,
+            None,
             None,
             None,
             &noop,
@@ -3357,6 +3446,7 @@ mod tests {
             &auth.user_id,
             "pc-1",
             &mut binding,
+            None,
             None,
             None,
             &noop,
@@ -3458,20 +3548,20 @@ mod tests {
         let noop = |_: &str, _: u64, _: u64| {};
 
         // 1. Windows syncs v1, Laptop pulls v1.
-        sync_share_once(&win_client, &mut db_win, &win_auth.vault_key, &win_auth.user_id, "win-pc", &mut win_bind, None, None, &noop).unwrap();
-        sync_share_once(&lap_client, &mut db_lap, &lap_auth.vault_key, &lap_auth.user_id, "lap-pc", &mut lap_bind, None, None, &noop).unwrap();
+        sync_share_once(&win_client, &mut db_win, &win_auth.vault_key, &win_auth.user_id, "win-pc", &mut win_bind, None, None, None, &noop).unwrap();
+        sync_share_once(&lap_client, &mut db_lap, &lap_auth.vault_key, &lap_auth.user_id, "lap-pc", &mut lap_bind, None, None, None, &noop).unwrap();
 
         // 2. Reboot to Linux on same shared partition, edit doc.txt -> v2.
         fs::write(shared_dir.join("doc.txt"), "v2-from-linux").unwrap();
-        sync_share_once(&lin_client, &mut db_lin, &lin_auth.vault_key, &lin_auth.user_id, "lin-pc", &mut lin_bind, None, None, &noop).unwrap();
+        sync_share_once(&lin_client, &mut db_lin, &lin_auth.vault_key, &lin_auth.user_id, "lin-pc", &mut lin_bind, None, None, None, &noop).unwrap();
 
         // 3. Laptop pulls v2 and edits doc.txt -> v3.
-        sync_share_once(&lap_client, &mut db_lap, &lap_auth.vault_key, &lap_auth.user_id, "lap-pc", &mut lap_bind, None, None, &noop).unwrap();
+        sync_share_once(&lap_client, &mut db_lap, &lap_auth.vault_key, &lap_auth.user_id, "lap-pc", &mut lap_bind, None, None, None, &noop).unwrap();
         fs::write(lap_dir.join("doc.txt"), "v3-from-laptop").unwrap();
-        sync_share_once(&lap_client, &mut db_lap, &lap_auth.vault_key, &lap_auth.user_id, "lap-pc", &mut lap_bind, None, None, &noop).unwrap();
+        sync_share_once(&lap_client, &mut db_lap, &lap_auth.vault_key, &lap_auth.user_id, "lap-pc", &mut lap_bind, None, None, None, &noop).unwrap();
 
         // 4. Reboot back to Windows (db_win still at v1, but .deltadrop-baseline.json is at v2) -> no false conflict!
-        let out_win = sync_share_once(&win_client, &mut db_win, &win_auth.vault_key, &win_auth.user_id, "win-pc", &mut win_bind, None, None, &noop).unwrap();
+        let out_win = sync_share_once(&win_client, &mut db_win, &win_auth.vault_key, &win_auth.user_id, "win-pc", &mut win_bind, None, None, None, &noop).unwrap();
         assert_eq!(out_win.conflicts_created, 0);
         assert_eq!(out_win.downloaded_files, 1);
         assert_eq!(fs::read_to_string(shared_dir.join("doc.txt")).unwrap(), "v3-from-laptop");

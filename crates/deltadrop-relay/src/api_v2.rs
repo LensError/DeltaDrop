@@ -81,6 +81,7 @@ pub fn build_api_v2_router(state: AppState) -> Router<AppState> {
                 .layer(DefaultBodyLimit::max(MAX_CHUNK_HTTP_BYTES)),
         )
         .route("/cache/status", get(get_cache_status))
+        .route("/cache/clear", post(clear_user_cache))
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -1139,6 +1140,39 @@ async fn get_cache_status(
         chunk_count,
         ttl_hours: state.blob_ttl_secs / 3600,
     }))
+}
+
+async fn clear_user_cache(
+    State(state): State<AppState>,
+    Extension(user): Extension<AuthUser>,
+) -> Result<StatusCode, StatusCode> {
+    let state_clone = state.clone();
+    let user_id = user.user_id;
+    tokio::task::spawn_blocking(move || -> Result<(), StatusCode> {
+        let _gc_guard = state_clone
+            .chunk_gc_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        {
+            let db = state_clone
+                .db
+                .lock()
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            db.execute(
+                "DELETE FROM user_chunks WHERE user_id = ?1",
+                params![user_id],
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        }
+        let user_dir = state_clone.chunks_dir.join(&user_id);
+        if user_dir.exists() {
+            let _ = std::fs::remove_dir_all(&user_dir);
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {

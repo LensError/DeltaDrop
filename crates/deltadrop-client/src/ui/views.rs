@@ -336,10 +336,13 @@ pub fn render_settings_view(
         // Section 2: Connected Devices
         render_devices_section(ui, snap, state, sync, &p);
 
-        // Section 3: App Updates
+        // Section 3: Relay Cache
+        render_cache_section(ui, snap, sync, &p);
+
+        // Section 4: App Updates
         render_updates_section(ui, app, snap, sync, &p);
 
-        // Section 4: Admin Users (only visible to Admins)
+        // Section 5: Admin Users (only visible to Admins)
         if snap.user_role == Some(UserRole::Admin) {
             render_admin_users_section(ui, snap, state, sync, &p);
         }
@@ -461,6 +464,45 @@ fn render_devices_section(
             .justify_between()
             .align_center();
         }
+    })
+    .w_frac(1.0)
+    .pb(14.0)
+    .gap(6.0)
+    .bd_bottom(1.0, p.border);
+}
+
+fn render_cache_section(ui: &mut UiContext, snap: &UiSnapshot, sync: &SyncHandle, p: &Palette) {
+    ui.col(|ui| {
+        ui.row(|ui| {
+            ui.txt("Relay Transit Cache").sz(14.0).bold().fg(p.text);
+            if ui
+                .btn("Clear My Relay Cache")
+                .sz(11.5)
+                .px(10.0)
+                .py(4.0)
+                .no_bg()
+                .bd(1.0, p.border)
+                .fg(p.text)
+                .clicked()
+            {
+                sync.send(SyncCommand::ClearRelayCache);
+            }
+        })
+        .w_frac(1.0)
+        .justify_between()
+        .align_center();
+
+        let summary = match &snap.cache_status {
+            Some(c) => format!(
+                "{} / {} used ({} chunks, auto-expires after {}h idle) - Clearing is safe; online PCs automatically re-upload chunks if an offline PC ever needs them.",
+                deltadrop_common::format_bytes(c.used_bytes),
+                deltadrop_common::format_bytes(c.max_bytes),
+                c.chunk_count,
+                c.ttl_hours
+            ),
+            None => "Cache status unavailable while offline.".to_string(),
+        };
+        ui.txt(&summary).sz(12.0).fg(p.muted);
     })
     .w_frac(1.0)
     .pb(14.0)

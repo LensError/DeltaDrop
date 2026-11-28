@@ -426,6 +426,15 @@ impl RelayClient {
         Ok((serde_json::from_slice(&resp.body)?, ms))
     }
 
+    pub fn clear_cache(&self) -> anyhow::Result<()> {
+        let (resp, _) = self.send(
+            HttpRequest::post(format!("{}/api/v2/cache/clear", self.base_url)),
+            true,
+        )?;
+        Self::check_ok(resp, "Clear cache failed")?;
+        Ok(())
+    }
+
     pub fn admin_list_users(&self) -> anyhow::Result<Vec<AdminUserInfo>> {
         let (resp, _) = self.send(
             HttpRequest::get(format!("{}/api/v2/admin/users", self.base_url)),

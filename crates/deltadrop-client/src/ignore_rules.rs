@@ -72,6 +72,10 @@ pub const IGNORE_PRESETS: &[IgnorePreset] = &[
         ],
     },
     IgnorePreset {
+        name: ".NET / C#",
+        patterns: &["bin/", "obj/", "*.user", "*.suo"],
+    },
+    IgnorePreset {
         name: "C / C++ / IDE",
         patterns: &[
             "build/",
@@ -175,7 +179,7 @@ impl IgnoreFilter {
     }
 }
 
-/// Auto-detects project markers in `dir` and returns matching ignore patterns.
+/// Auto-detects project markers in `dir` (up to 2 subfolder levels deep) and returns matching ignore patterns.
 pub fn detect_project_ignore_patterns(dir: &Path) -> Vec<String> {
     let mut out = Vec::new();
     let mut push_preset = |name: &str| {
@@ -189,26 +193,107 @@ pub fn detect_project_ignore_patterns(dir: &Path) -> Vec<String> {
     };
 
     push_preset("OS Junk");
-    if dir.join("Cargo.toml").is_file() {
-        push_preset("Rust");
-    }
-    if dir.join("package.json").is_file() {
-        push_preset("Node / Web");
-    }
-    if dir.join("Assets").is_dir() && dir.join("ProjectSettings").is_dir() {
-        push_preset("Unity");
-    }
-    if dir.join(".venv").is_dir()
-        || dir.join("venv").is_dir()
-        || dir.join("pyproject.toml").is_file()
-        || dir.join("requirements.txt").is_file()
-    {
-        push_preset("Python");
-    }
-    if dir.join("CMakeLists.txt").is_file() || dir.join(".vs").is_dir() {
-        push_preset("C / C++ / IDE");
+
+    let mut dirs_to_check = vec![(dir.to_path_buf(), 0usize)];
+    let mut visited = 0usize;
+    while let Some((cur, depth)) = dirs_to_check.pop() {
+        if visited > 128 {
+            break;
+        }
+        visited += 1;
+
+        if cur.join("Cargo.toml").is_file() {
+            push_preset("Rust");
+        }
+        if cur.join("package.json").is_file() {
+            push_preset("Node / Web");
+        }
+        if cur.join("Assets").is_dir() && cur.join("ProjectSettings").is_dir() {
+            push_preset("Unity");
+        }
+        if cur.join(".venv").is_dir()
+            || cur.join("venv").is_dir()
+            || cur.join("pyproject.toml").is_file()
+            || cur.join("requirements.txt").is_file()
+        {
+            push_preset("Python");
+        }
+        if cur.join("CMakeLists.txt").is_file() || cur.join(".vs").is_dir() {
+            push_preset("C / C++ / IDE");
+        }
+
+        if let Ok(rd) = std::fs::read_dir(&cur) {
+            for entry in rd.flatten() {
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if name_str.ends_with(".csproj") || name_str.ends_with(".sln") {
+                    push_preset(".NET / C#");
+                }
+                if depth < 2
+                    && entry.file_type().is_ok_and(|ft| ft.is_dir())
+                    && !matches!(
+                        name_str.as_ref(),
+                        ".git"
+                            | "target"
+                            | "node_modules"
+                            | "Library"
+                            | "Temp"
+                            | "bin"
+                            | "obj"
+                            | ".venv"
+                            | "venv"
+                            | ".vs"
+                            | ".idea"
+                            | "dist"
+                            | "build"
+                    )
+                {
+                    dirs_to_check.push((entry.path(), depth + 1));
+                }
+            }
+        }
     }
     out
+}
+
+/// Computes `(file_count, total_bytes)` of files in `root` that would be synced under `patterns`.
+pub fn estimate_sync_size(root: &Path, patterns: &[String]) -> (usize, u64) {
+    let filter = IgnoreFilter::from_patterns(root, patterns);
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(rel_os) = path.strip_prefix(root) else {
+                continue;
+            };
+            let rel = rel_os.to_string_lossy().replace('\\', "/");
+            if rel.is_empty() {
+                continue;
+            }
+            if ft.is_dir() {
+                if filter.should_sync(&rel, true) {
+                    stack.push(path);
+                }
+            } else if ft.is_file() && filter.should_sync(&rel, false) {
+                if let Ok(m) = entry.metadata() {
+                    files += 1;
+                    bytes = bytes.saturating_add(m.len());
+                }
+            }
+        }
+    }
+    (files, bytes)
 }
 
 pub fn preset_is_enabled(patterns: &[String], preset: &IgnorePreset) -> bool {
