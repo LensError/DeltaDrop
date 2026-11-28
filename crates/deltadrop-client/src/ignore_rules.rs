@@ -2,7 +2,7 @@ use std::path::Path;
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 
-// Internal safety patterns so DeltaDrop never syncs temp staging files or conflict backups.
+// Internal safety patterns so DeltaDrop never syncs temp staging files, git lockfiles, or conflict backups.
 const INTERNAL_SAFETY_PATTERNS: &[&str] = &[
     ".deltadrop-tmp*",
     "*.deltadrop-tmp*",
@@ -12,6 +12,8 @@ const INTERNAL_SAFETY_PATTERNS: &[&str] = &[
     ".deltadrop-share",
     ".deltadrop-baseline.json",
     ".deltadrop-baseline.json.tmp*",
+    ".git/index.lock",
+    ".git/**/*.lock",
 ];
 
 pub struct IgnorePreset {
@@ -83,8 +85,12 @@ pub const IGNORE_PRESETS: &[IgnorePreset] = &[
         ],
     },
     IgnorePreset {
-        name: "Git / OS Junk",
-        patterns: &[".git/", ".DS_Store", "Thumbs.db", "desktop.ini"],
+        name: "OS Junk",
+        patterns: &[".DS_Store", "Thumbs.db", "desktop.ini"],
+    },
+    IgnorePreset {
+        name: "Git (.git/)",
+        patterns: &[".git/"],
     },
 ];
 
@@ -182,7 +188,7 @@ pub fn detect_project_ignore_patterns(dir: &Path) -> Vec<String> {
         }
     };
 
-    push_preset("Git / OS Junk");
+    push_preset("OS Junk");
     if dir.join("Cargo.toml").is_file() {
         push_preset("Rust");
     }
@@ -261,14 +267,22 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("ProjectSettings")).unwrap();
         std::fs::write(dir.path().join("Cargo.toml"), "[package]\n").unwrap();
 
-        let pats = detect_project_ignore_patterns(dir.path());
+        let mut pats = detect_project_ignore_patterns(dir.path());
         let filter = IgnoreFilter::from_patterns(dir.path(), &pats);
         assert!(!filter.should_sync("Library/ArtifactDB", false));
         assert!(!filter.should_sync("target/debug/app.exe", false));
-        assert!(!filter.should_sync(".git/HEAD", false));
+        assert!(!filter.should_sync(".DS_Store", false));
+        assert!(!filter.should_sync(".git/index.lock", false));
+        assert!(filter.should_sync(".git/HEAD", false));
         assert!(!filter.should_sync("foo.sync-conflict-pc-123.cs", false));
         assert!(filter.should_sync("Assets/Scripts/Player.cs", false));
         assert!(filter.should_sync("src/main.rs", false));
+
+        // Toggling the optional Git preset on ignores .git/
+        let git_preset = IGNORE_PRESETS.iter().find(|p| p.name == "Git (.git/)").unwrap();
+        toggle_preset_patterns(&mut pats, git_preset, true);
+        let git_ignored = IgnoreFilter::from_patterns(dir.path(), &pats);
+        assert!(!git_ignored.should_sync(".git/HEAD", false));
     }
 
     #[test]

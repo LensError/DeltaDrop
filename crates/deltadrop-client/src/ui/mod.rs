@@ -7,8 +7,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use deltadrop_common::UserRole;
-use lumenic::{App, CsdAction, DialogHandle, TextEditState, TrayConfig, TrayEvent, UiContext};
+use lumenic::{
+    App, CsdAction, DialogHandle, TextEditState, TrayConfig, TrayEvent, UiContext,
+};
 
 use crate::config::{resolve_safe_share_target, ClientConfig};
 use crate::sync::{RemoteSharePreview, SyncCommand, SyncHandle};
@@ -70,6 +71,7 @@ impl IgnoreEditorState {
 
 pub struct UiState {
     pub start_minimized: bool,
+    pub window_visible: bool,
     pub active_tab: usize,
     pub relay_url: TextEditState,
     pub username: TextEditState,
@@ -80,6 +82,7 @@ pub struct UiState {
     pub auto_check_updates: bool,
     pub start_on_login: bool,
     pub topology: topology::TopologyState,
+    pub expanded_share_actions: Option<String>,
     pub assign_modal: Option<AssignModalState>,
     pub ignore_editor: Option<IgnoreEditorState>,
     pub confirm_delete_share: Option<String>,
@@ -104,8 +107,10 @@ impl UiState {
         focus_requested: Arc<AtomicBool>,
     ) -> Self {
         let first_run = cfg.session_token.is_empty();
+        let hidden_init = start_minimized && !first_run;
         Self {
-            start_minimized: start_minimized && !first_run,
+            start_minimized: hidden_init,
+            window_visible: !hidden_init,
             active_tab: 0,
             relay_url: TextEditState::with_text(&cfg.relay_url),
             username: TextEditState::with_text(&cfg.username),
@@ -116,6 +121,7 @@ impl UiState {
             auto_check_updates: cfg.auto_check_updates,
             start_on_login: crate::os_integration::is_autostart_enabled(),
             topology: topology::TopologyState::default(),
+            expanded_share_actions: None,
             assign_modal: None,
             ignore_editor: None,
             confirm_delete_share: None,
@@ -160,11 +166,13 @@ pub fn render_ui(ui: &mut UiContext, app: &mut App, sync: &SyncHandle, state: &m
     for event in app.take_tray_events() {
         match event {
             TrayEvent::Click | TrayEvent::DoubleClick => {
+                state.window_visible = true;
                 app.show_window();
                 app.focus_window();
             }
             TrayEvent::Menu(id) => match id.as_str() {
                 "show" => {
+                    state.window_visible = true;
                     app.show_window();
                     app.focus_window();
                 }
@@ -183,14 +191,15 @@ pub fn render_ui(ui: &mut UiContext, app: &mut App, sync: &SyncHandle, state: &m
 
     if state.start_minimized {
         state.start_minimized = false;
+        state.window_visible = false;
         app.hide_window();
     }
     if state.focus_requested.swap(false, Ordering::SeqCst) {
+        state.window_visible = true;
         app.show_window();
         app.focus_window();
     }
 
-    // Poll file dialogs (ignore-pattern detection runs on the sync thread).
     if let Some(dlg) = state.add_folder_picker.take() {
         if let Some(res) = dlg.poll() {
             if let Some(path) = res {
@@ -233,7 +242,6 @@ pub fn render_ui(ui: &mut UiContext, app: &mut App, sync: &SyncHandle, state: &m
     let p = Palette::default();
     let snap = sync.snapshot();
 
-    // Auto-restart cleanly when a server-newer auto-update has been staged and verified.
     if snap.auto_restart_for_update {
         sync.send(SyncCommand::Shutdown);
         if updater::restart_self().is_ok() {
@@ -246,7 +254,7 @@ pub fn render_ui(ui: &mut UiContext, app: &mut App, sync: &SyncHandle, state: &m
     ui.col(|ui| {
         // Custom CSD Header Bar
         let title = if snap.authenticated {
-            format!("DeltaDrop - {} @ {}", snap.username, snap.device_name)
+            format!("DeltaDrop  -  {} @ {}", snap.username, snap.device_name)
         } else {
             "DeltaDrop".to_string()
         };
@@ -254,7 +262,10 @@ pub fn render_ui(ui: &mut UiContext, app: &mut App, sync: &SyncHandle, state: &m
         match csd {
             CsdAction::Minimize => app.minimize_window(),
             CsdAction::ToggleMaximize => app.toggle_maximize_window(),
-            CsdAction::Close => app.hide_window(),
+            CsdAction::Close => {
+                state.window_visible = false;
+                app.hide_window();
+            }
             CsdAction::StartDrag => app.drag_window(),
             CsdAction::None => {}
         }
@@ -264,58 +275,48 @@ pub fn render_ui(ui: &mut UiContext, app: &mut App, sync: &SyncHandle, state: &m
             return;
         }
 
-        // Navigation + Global Actions Bar
+        // Minimalist Unboxed Navigation Bar (3 flat tabs: Sync, Activity, Settings)
         ui.row(|ui| {
             ui.row(|ui| {
-                let is_admin = snap.user_role == Some(UserRole::Admin);
-                let mut tabs: Vec<(usize, String)> = vec![
-                    (
-                        0,
-                        if snap.unassigned_shares.is_empty() {
-                            "Folders".to_string()
-                        } else {
-                            format!("Folders ({} new)", snap.unassigned_shares.len())
-                        },
-                    ),
-                    (1, "Network".to_string()),
-                    (
-                        2,
-                        if snap.conflicts.is_empty() {
-                            "Conflicts".to_string()
-                        } else {
-                            format!("Conflicts ({})", snap.conflicts.len())
-                        },
-                    ),
-                    (3, "Activity".to_string()),
-                    (4, "Settings".to_string()),
+                let sync_label = if !snap.conflicts.is_empty() {
+                    format!("Sync ({} conflict)", snap.conflicts.len())
+                } else if !snap.unassigned_shares.is_empty() {
+                    format!("Sync ({} new)", snap.unassigned_shares.len())
+                } else {
+                    "Sync".to_string()
+                };
+                let tabs = [
+                    (0usize, sync_label),
+                    (1usize, "Activity".to_string()),
+                    (2usize, "Settings".to_string()),
                 ];
-                if is_admin {
-                    tabs.push((5, "Users".to_string()));
-                }
 
                 for (idx, label) in tabs {
                     let active = state.active_tab == idx;
-                    if ui
+                    let mut btn = ui
                         .btn(&label)
-                        .sz(12.0)
-                        .px(11.0)
-                        .py(5.0)
-                        .bg(if active { p.surface_alt } else { p.bg })
-                        .bd(1.0, if active { p.accent } else { p.border })
-                        .fg(if active { p.accent } else { p.muted })
-                        .clicked()
-                    {
+                        .sz(12.5)
+                        .px(10.0)
+                        .py(6.0)
+                        .no_bg()
+                        .fg(if active { p.text } else { p.muted });
+                    if active {
+                        btn = btn.bd_bottom(2.0, p.accent);
+                    }
+                    if btn.clicked() {
                         state.active_tab = idx;
                         state.clear_confirmations();
-                        if idx == 1 {
+                        if idx == 2 {
                             sync.send(SyncCommand::RefreshDevices);
-                        } else if idx == 5 {
-                            sync.send(SyncCommand::AdminRefreshUsers);
+                            if snap.user_role == Some(deltadrop_common::UserRole::Admin) {
+                                sync.send(SyncCommand::AdminRefreshUsers);
+                            }
                         }
                     }
                 }
             })
-            .gap(6.0);
+            .gap(12.0)
+            .align_center();
 
             ui.row(|ui| {
                 if ui
@@ -328,123 +329,59 @@ pub fn render_ui(ui: &mut UiContext, app: &mut App, sync: &SyncHandle, state: &m
                     .px(12.0)
                     .py(5.0)
                     .bg(p.accent)
-                    .bd(1.0, p.accent)
                     .fg(p.bg)
+                    .r(4.0)
                     .clicked()
                 {
                     sync.send(SyncCommand::SyncNow(None));
                 }
                 if ui
                     .btn(if snap.global_paused {
-                        "Resume All"
+                        "Resume"
                     } else {
-                        "Pause All"
+                        "Pause"
                     })
                     .sz(12.0)
                     .px(10.0)
                     .py(5.0)
-                    .bg(p.surface_alt)
+                    .no_bg()
                     .bd(1.0, p.border)
-                    .fg(p.text)
+                    .fg(p.muted)
+                    .r(4.0)
                     .clicked()
                 {
                     sync.send(SyncCommand::ToggleGlobalPause);
                 }
             })
-            .gap(6.0)
+            .gap(8.0)
             .align_center();
         })
         .w_frac(1.0)
-        .px(16.0)
-        .py(8.0)
-        .bg(p.surface)
-        .bd(1.0, p.border)
+        .px(20.0)
+        .py(6.0)
+        .bg(p.bg)
+        .bd_bottom(1.0, p.border)
         .justify_between()
         .align_center();
 
-        // Error / Local Feedback / Notice banner with dismiss button
+        // Dismissible status banner
         if let Some(ref err) = snap.last_error {
-            ui.row(|ui| {
-                ui.txt(err).sz(12.0).fg(p.err_red);
-                if ui
-                    .btn("Dismiss")
-                    .sz(10.5)
-                    .px(8.0)
-                    .py(2.0)
-                    .bg(p.bg)
-                    .bd(1.0, p.border)
-                    .fg(p.muted)
-                    .clicked()
-                {
-                    sync.send(SyncCommand::ClearError);
-                }
-            })
-            .w_frac(1.0)
-            .px(16.0)
-            .py(6.0)
-            .bg(p.surface_alt)
-            .justify_between()
-            .align_center();
+            render_banner(ui, err, p.err_red, &p, || sync.send(SyncCommand::ClearError));
         } else if let Some(ref msg) = state.local_feedback.clone() {
-            ui.row(|ui| {
-                ui.txt(msg).sz(12.0).fg(p.warn_amber);
-                if ui
-                    .btn("Dismiss")
-                    .sz(10.5)
-                    .px(8.0)
-                    .py(2.0)
-                    .bg(p.bg)
-                    .bd(1.0, p.border)
-                    .fg(p.muted)
-                    .clicked()
-                {
-                    state.local_feedback = None;
-                }
-            })
-            .w_frac(1.0)
-            .px(16.0)
-            .py(6.0)
-            .bg(p.surface_alt)
-            .justify_between()
-            .align_center();
+            render_banner(ui, msg, p.warn_amber, &p, || state.local_feedback = None);
         } else if let Some(ref notice) = snap.last_notice {
-            ui.row(|ui| {
-                ui.txt(notice).sz(12.0).fg(p.ok_green);
-                if ui
-                    .btn("Dismiss")
-                    .sz(10.5)
-                    .px(8.0)
-                    .py(2.0)
-                    .bg(p.bg)
-                    .bd(1.0, p.border)
-                    .fg(p.muted)
-                    .clicked()
-                {
-                    sync.send(SyncCommand::ClearNotice);
-                }
-            })
-            .w_frac(1.0)
-            .px(16.0)
-            .py(6.0)
-            .bg(p.surface_alt)
-            .justify_between()
-            .align_center();
+            render_banner(ui, notice, p.ok_green, &p, || sync.send(SyncCommand::ClearNotice));
         }
 
-        // Scrollable Main Content (flex-grow to fill remaining height without clipping bottom)
+        // Scrollable Main Content
         ui.scroll("main_scroll", |ui| {
             ui.col(|ui| match state.active_tab {
-                0 => dashboard::render_folders_view(ui, app, &snap, state, sync),
-                1 => views::render_devices_view(ui, &snap, state, sync),
-                2 => views::render_conflicts_view(ui, &snap, sync),
-                3 => views::render_activity_view(ui, &snap, sync),
-                4 => views::render_settings_view(ui, app, &snap, state, sync),
-                5 => views::render_admin_users_view(ui, &snap, state, sync),
-                _ => dashboard::render_folders_view(ui, app, &snap, state, sync),
+                0 => dashboard::render_sync_view(ui, app, &snap, state, sync),
+                1 => views::render_activity_view(ui, &snap, sync),
+                2 => views::render_settings_view(ui, app, &snap, state, sync),
+                _ => dashboard::render_sync_view(ui, app, &snap, state, sync),
             })
-            .w_frac(1.0)
-            .p(16.0)
-            .gap(12.0);
+            .w_frac(1.0);
         })
         .w_frac(1.0)
         .grow(1.0);
@@ -452,4 +389,43 @@ pub fn render_ui(ui: &mut UiContext, app: &mut App, sync: &SyncHandle, state: &m
     .w_frac(1.0)
     .h_frac(1.0)
     .bg(p.bg);
+
+    // Keep cloud particle beams smoothly animated while the canvas is visible (0% CPU when hidden in tray).
+    if state.window_visible && (!snap.authenticated || state.active_tab == 0) {
+        app.request_redraw();
+    }
+}
+
+fn render_banner<F: FnOnce()>(
+    ui: &mut UiContext,
+    text: &str,
+    color: lumenic::Color,
+    p: &Palette,
+    on_dismiss: F,
+) {
+    let mut dismiss = false;
+    ui.row(|ui| {
+        ui.txt(text).sz(12.0).fg(color);
+        if ui
+            .btn("Dismiss")
+            .sz(10.5)
+            .px(8.0)
+            .py(2.0)
+            .no_bg()
+            .fg(p.muted)
+            .clicked()
+        {
+            dismiss = true;
+        }
+    })
+    .w_frac(1.0)
+    .px(20.0)
+    .py(6.0)
+    .bg(p.surface)
+    .bd_bottom(1.0, p.border)
+    .justify_between()
+    .align_center();
+    if dismiss {
+        on_dismiss();
+    }
 }
