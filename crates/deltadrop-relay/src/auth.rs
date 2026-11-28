@@ -1,21 +1,20 @@
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
-use argon2::Argon2;
+use argon2::{Algorithm, Argon2, Params, Version};
 use axum::extract::{ConnectInfo, Request, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use deltadrop_common::{
-    constant_time_eq_blake3, decode_hex_32, derive_auth_and_vault_keys, encode_hex, UserRole,
-    GATE_HEADER,
-};
+use deltadrop_common::{decode_hex_32, derive_auth_and_vault_keys, encode_hex, UserRole};
 use rand::RngCore;
 use rusqlite::{params, OptionalExtension};
 
 use crate::storage::now_ms;
 use crate::AppState;
+
+const MAX_RATE_LIMIT_ENTRIES: usize = 10_000;
 
 #[derive(Clone, Debug)]
 pub struct AuthUser {
@@ -23,6 +22,7 @@ pub struct AuthUser {
     #[allow(dead_code)]
     pub username: String,
     pub role: UserRole,
+    pub device_id: String,
 }
 
 impl AuthUser {
@@ -42,8 +42,11 @@ pub struct RateLimitEntry {
     pub requests_in_window: u32,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct SocketAddrWrapper(pub IpAddr);
+pub fn pinned_argon2() -> Argon2<'static> {
+    // Pinned Argon2id v1.3 (19 MiB, 2 iterations, 1 lane, 32-byte output).
+    let params = Params::new(19 * 1024, 2, 1, Some(32)).expect("valid Argon2id params");
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+}
 
 pub fn hash_session_token(token: &str) -> String {
     blake3::hash(token.as_bytes()).to_hex().to_string()
@@ -54,7 +57,7 @@ pub fn hash_auth_key(auth_key_bytes: &[u8]) -> anyhow::Result<String> {
     rand::thread_rng().fill_bytes(&mut salt_bytes);
     let salt = SaltString::encode_b64(&salt_bytes)
         .map_err(|e| anyhow::anyhow!("Salt encode failed: {e}"))?;
-    let hash = Argon2::default()
+    let hash = pinned_argon2()
         .hash_password(auth_key_bytes, &salt)
         .map_err(|e| anyhow::anyhow!("Argon2id hash failed: {e}"))?;
     Ok(hash.to_string())
@@ -64,7 +67,7 @@ pub fn verify_auth_key(auth_key_bytes: &[u8], phc_hash: &str) -> bool {
     let Ok(parsed) = PasswordHash::new(phc_hash) else {
         return false;
     };
-    Argon2::default()
+    pinned_argon2()
         .verify_password(auth_key_bytes, &parsed)
         .is_ok()
 }
@@ -73,7 +76,7 @@ pub fn derive_auth_key_for_cli(password: &str, salt_hex: &str) -> anyhow::Result
     let salt =
         decode_hex_32(salt_hex).ok_or_else(|| anyhow::anyhow!("Invalid 32-byte salt hex"))?;
     let mut master = [0u8; 32];
-    Argon2::default()
+    pinned_argon2()
         .hash_password_into(password.as_bytes(), &salt[..16], &mut master)
         .map_err(|e| anyhow::anyhow!("Argon2id derivation failed: {e}"))?;
     let (auth_key, _) = derive_auth_and_vault_keys(&master);
@@ -86,43 +89,27 @@ pub fn generate_random_hex_32() -> String {
     encode_hex(&bytes)
 }
 
-pub fn check_network_gate(expected: Option<&str>, provided: Option<&str>) -> bool {
-    match expected.map(str::trim).filter(|s| !s.is_empty()) {
-        None => true,
-        Some(exp) => {
-            let prov = provided.unwrap_or("").trim();
-            constant_time_eq_blake3(prov.as_bytes(), exp.as_bytes())
-        }
-    }
-}
-
-pub async fn gate_middleware(
-    State(state): State<AppState>,
-    req: Request,
-    next: Next,
-) -> Result<Response, StatusCode> {
-    let provided = req.headers().get(GATE_HEADER).and_then(|v| v.to_str().ok());
-    if !check_network_gate(state.network_secret.as_deref(), provided) {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
-    Ok(next.run(req).await)
-}
-
-fn extract_client_ip(headers: &HeaderMap, req_ext: &axum::http::Extensions) -> IpAddr {
-    if let Some(fwd) = headers
-        .get("cf-connecting-ip")
-        .or_else(|| headers.get("x-forwarded-for"))
-        .and_then(|v| v.to_str().ok())
-    {
-        if let Some(first) = fwd.split(',').next() {
-            if let Ok(ip) = first.trim().parse::<IpAddr>() {
-                return ip;
+pub fn extract_client_ip(
+    headers: &HeaderMap,
+    req_ext: &axum::http::Extensions,
+    trust_proxy: bool,
+) -> IpAddr {
+    if trust_proxy {
+        if let Some(fwd) = headers
+            .get("cf-connecting-ip")
+            .or_else(|| headers.get("x-forwarded-for"))
+            .and_then(|v| v.to_str().ok())
+        {
+            if let Some(first) = fwd.split(',').next() {
+                if let Ok(ip) = first.trim().parse::<IpAddr>() {
+                    return ip;
+                }
             }
         }
     }
     req_ext
-        .get::<ConnectInfo<SocketAddrWrapper>>()
-        .map(|c| c.0 .0)
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0.ip())
         .unwrap_or(IpAddr::from([127, 0, 0, 1]))
 }
 
@@ -131,13 +118,24 @@ pub async fn auth_rate_limit_middleware(
     req: Request,
     next: Next,
 ) -> Response {
-    let ip = extract_client_ip(req.headers(), req.extensions());
+    let ip = extract_client_ip(req.headers(), req.extensions(), state.trust_proxy);
+    let is_login_post =
+        req.method() == Method::POST && req.uri().path().ends_with("/auth/login");
     let now = Instant::now();
     {
         let mut map = state
             .auth_rate_limits
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        if map.len() >= MAX_RATE_LIMIT_ENTRIES {
+            map.retain(|_, e| {
+                e.blocked_until.is_some_and(|u| u > now)
+                    || now.duration_since(e.window_start) < Duration::from_secs(300)
+            });
+            if map.len() >= MAX_RATE_LIMIT_ENTRIES {
+                map.clear();
+            }
+        }
         let entry = map.entry(ip).or_insert(RateLimitEntry {
             failures: 0,
             blocked_until: None,
@@ -185,7 +183,7 @@ pub async fn auth_rate_limit_middleware(
                 entry.blocked_until = Some(Instant::now() + Duration::from_secs(backoff_secs));
             }
         }
-    } else if resp.status().is_success() {
+    } else if is_login_post && resp.status().is_success() {
         let mut map = state
             .auth_rate_limits
             .lock()
@@ -204,7 +202,7 @@ pub fn lookup_session_user(state: &AppState, token: &str) -> Result<Option<AuthU
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let row = db
         .query_row(
-            "SELECT u.id, u.username, u.role, u.disabled, s.expires_at_ms
+            "SELECT u.id, u.username, u.role, u.disabled, s.expires_at_ms, s.device_id
              FROM sessions s
              JOIN users u ON u.id = s.user_id
              WHERE s.token_hash = ?1",
@@ -216,13 +214,14 @@ pub fn lookup_session_user(state: &AppState, token: &str) -> Result<Option<AuthU
                     r.get::<_, String>(2)?,
                     r.get::<_, i64>(3)?,
                     r.get::<_, i64>(4)?,
+                    r.get::<_, String>(5)?,
                 ))
             },
         )
         .optional()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    let Some((user_id, username, role_str, disabled, expires_at_ms)) = row else {
+    let Some((user_id, username, role_str, disabled, expires_at_ms, device_id)) = row else {
         return Ok(None);
     };
     if disabled != 0 || expires_at_ms <= now {
@@ -232,6 +231,7 @@ pub fn lookup_session_user(state: &AppState, token: &str) -> Result<Option<AuthU
         user_id,
         username,
         role: UserRole::from_db(&role_str),
+        device_id,
     }))
 }
 

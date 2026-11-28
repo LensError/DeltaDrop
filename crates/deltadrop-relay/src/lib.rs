@@ -4,18 +4,19 @@ mod db;
 mod storage;
 
 use std::collections::HashMap;
+use std::io::Read;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::{Request, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use axum::Router;
-use deltadrop_common::{PROTOCOL_HEADER, PROTOCOL_VERSION};
+use axum::{Json, Router};
+use deltadrop_common::{PROTOCOL_HEADER, PROTOCOL_VERSION, SERVER_VERSION_HEADER};
 use rusqlite::{params, Connection};
 use tokio::sync::{mpsc, Semaphore};
 use tracing::info;
@@ -31,11 +32,13 @@ pub type WsClientMap = Arc<Mutex<HashMap<(String, String), mpsc::UnboundedSender
 #[derive(Clone)]
 pub struct AppState {
     pub db: Arc<Mutex<Connection>>,
+    pub chunk_gc_lock: Arc<Mutex<()>>,
     pub chunks_dir: PathBuf,
-    pub network_secret: Option<String>,
+    pub trust_proxy: bool,
     pub max_bytes: u64,
     pub blob_ttl_secs: u64,
     pub concurrency: Arc<Semaphore>,
+    pub ws_semaphore: Arc<Semaphore>,
     pub auth_rate_limits: Arc<Mutex<HashMap<IpAddr, RateLimitEntry>>>,
     pub ws_clients: WsClientMap,
 }
@@ -46,14 +49,25 @@ impl AppState {
         let _ = std::fs::create_dir_all(&chunks_dir);
         Self {
             db: Arc::new(Mutex::new(db)),
+            chunk_gc_lock: Arc::new(Mutex::new(())),
             chunks_dir,
-            network_secret: None,
+            trust_proxy: false,
             max_bytes,
             blob_ttl_secs: 72 * 3600,
             concurrency: Arc::new(Semaphore::new(64)),
+            ws_semaphore: Arc::new(Semaphore::new(256)),
             auth_rate_limits: Arc::new(Mutex::new(HashMap::new())),
             ws_clients: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+}
+
+fn attach_version_headers(resp: &mut Response) {
+    if let Ok(val) = HeaderValue::from_str(PROTOCOL_VERSION) {
+        resp.headers_mut().insert(PROTOCOL_HEADER, val);
+    }
+    if let Ok(val) = HeaderValue::from_str(env!("CARGO_PKG_VERSION")) {
+        resp.headers_mut().insert(SERVER_VERSION_HEADER, val);
     }
 }
 
@@ -61,14 +75,16 @@ async fn limit_and_timeout_middleware(
     State(state): State<AppState>,
     req: Request,
     next: Next,
-) -> Result<Response, StatusCode> {
+) -> Response {
     if let Some(ver) = req
         .headers()
         .get(PROTOCOL_HEADER)
         .and_then(|v| v.to_str().ok())
     {
         if ver.trim() != PROTOCOL_VERSION {
-            return Err(StatusCode::UPGRADE_REQUIRED);
+            let mut resp = StatusCode::UPGRADE_REQUIRED.into_response();
+            attach_version_headers(&mut resp);
+            return resp;
         }
     }
     let is_ws = req
@@ -77,34 +93,40 @@ async fn limit_and_timeout_middleware(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
     if is_ws {
-        return Ok(next.run(req).await);
+        return next.run(req).await;
     }
-    let _permit = state
-        .concurrency
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let mut resp = tokio::time::timeout(Duration::from_secs(60), next.run(req))
-        .await
-        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?;
-    if let Ok(val) = axum::http::HeaderValue::from_str(PROTOCOL_VERSION) {
-        resp.headers_mut().insert(PROTOCOL_HEADER, val);
-    }
-    Ok(resp)
+    let Ok(_permit) = state.concurrency.clone().try_acquire_owned() else {
+        let mut resp = StatusCode::SERVICE_UNAVAILABLE.into_response();
+        attach_version_headers(&mut resp);
+        return resp;
+    };
+    let mut resp = match tokio::time::timeout(Duration::from_secs(60), next.run(req)).await {
+        Ok(r) => r,
+        Err(_) => StatusCode::REQUEST_TIMEOUT.into_response(),
+    };
+    attach_version_headers(&mut resp);
+    resp
 }
 
-async fn healthz() -> &'static str {
-    "ok"
+async fn healthz() -> Response {
+    let mut resp = Json(serde_json::json!({
+        "status": "ok",
+        "version": env!("CARGO_PKG_VERSION"),
+        "protocol": PROTOCOL_VERSION,
+    }))
+    .into_response();
+    attach_version_headers(&mut resp);
+    resp
 }
 
 pub fn build_router(state: AppState) -> Router {
+    let api = api_v2::build_api_v2_router(state.clone()).layer(middleware::from_fn_with_state(
+        state.clone(),
+        limit_and_timeout_middleware,
+    ));
     Router::new()
         .route("/healthz", get(healthz))
-        .merge(api_v2::build_api_v2_router(state.clone()))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            limit_and_timeout_middleware,
-        ))
+        .merge(api)
         .with_state(state)
 }
 
@@ -132,7 +154,11 @@ async fn shutdown_signal() {
 
 pub async fn serve_on(listener: tokio::net::TcpListener, state: AppState) -> anyhow::Result<()> {
     let app = build_router(state);
-    axum::serve(listener, app).await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }
 
@@ -167,6 +193,7 @@ pub fn seed_user_in_db(
 fn handle_user_create_cli(args: &[String]) -> anyhow::Result<()> {
     let mut username = None;
     let mut password = None;
+    let mut password_stdin = false;
     let mut is_admin = false;
     let mut i = 0;
     while i < args.len() {
@@ -179,6 +206,9 @@ fn handle_user_create_cli(args: &[String]) -> anyhow::Result<()> {
                 i += 1;
                 password = args.get(i).cloned();
             }
+            "--password-stdin" => {
+                password_stdin = true;
+            }
             "--admin" => {
                 is_admin = true;
             }
@@ -187,12 +217,20 @@ fn handle_user_create_cli(args: &[String]) -> anyhow::Result<()> {
         i += 1;
     }
     let username = username
+        .or_else(|| std::env::var("DELTADROP_ADMIN_USER").ok())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow::anyhow!("--username is required"))?;
+
+    if password.is_none() && password_stdin {
+        let mut buf = String::new();
+        std::io::stdin().read_to_string(&mut buf)?;
+        password = Some(buf.trim_end_matches(&['\r', '\n'][..]).to_string());
+    }
     let password = password
+        .or_else(|| std::env::var("DELTADROP_ADMIN_PASSWORD").ok())
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("--password is required"))?;
+        .ok_or_else(|| anyhow::anyhow!("--password, --password-stdin, or DELTADROP_ADMIN_PASSWORD is required"))?;
 
     let data_dir = PathBuf::from(
         std::env::var("DELTADROP_DATA_DIR").unwrap_or_else(|_| "/var/lib/deltadrop".to_string()),
@@ -219,10 +257,9 @@ pub async fn run_server() -> anyhow::Result<()> {
     let data_dir = PathBuf::from(
         std::env::var("DELTADROP_DATA_DIR").unwrap_or_else(|_| "/var/lib/deltadrop".to_string()),
     );
-    let network_secret = std::env::var("RELAY_NETWORK_SECRET")
+    let trust_proxy = std::env::var("DELTADROP_TRUST_PROXY")
         .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
 
     let max_bytes: u64 = if let Ok(gb_str) = std::env::var("MAX_CACHE_GB") {
         let gb: u64 = gb_str.trim().parse().unwrap_or(50);
@@ -248,12 +285,23 @@ pub async fn run_server() -> anyhow::Result<()> {
 
     let mut state = AppState::new(conn, data_dir, max_bytes);
     state.blob_ttl_secs = blob_ttl_secs;
-    state.network_secret = network_secret;
+    state.trust_proxy = trust_proxy;
 
-    gc_expired_user_chunks(&state.db, &state.chunks_dir, state.blob_ttl_secs);
-    evict_lru_user_chunks(&state.db, &state.chunks_dir, state.max_bytes);
+    gc_expired_user_chunks(
+        &state.db,
+        &state.chunk_gc_lock,
+        &state.chunks_dir,
+        state.blob_ttl_secs,
+    );
+    evict_lru_user_chunks(
+        &state.db,
+        &state.chunk_gc_lock,
+        &state.chunks_dir,
+        state.max_bytes,
+    );
 
     let gc_db = state.db.clone();
+    let gc_lock = state.chunk_gc_lock.clone();
     let gc_chunks_dir = state.chunks_dir.clone();
     let gc_ttl = state.blob_ttl_secs;
     let gc_max = state.max_bytes;
@@ -262,20 +310,29 @@ pub async fn run_server() -> anyhow::Result<()> {
         tick.tick().await;
         loop {
             tick.tick().await;
-            gc_expired_user_chunks(&gc_db, &gc_chunks_dir, gc_ttl);
-            evict_lru_user_chunks(&gc_db, &gc_chunks_dir, gc_max);
+            let db = gc_db.clone();
+            let lock = gc_lock.clone();
+            let dir = gc_chunks_dir.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                gc_expired_user_chunks(&db, &lock, &dir, gc_ttl);
+                evict_lru_user_chunks(&db, &lock, &dir, gc_max);
+            })
+            .await;
         }
     });
 
     let app = build_router(state);
     info!(
-        "deltadrop-relay v{} listening on {bind_addr} (max_bytes={max_bytes}, ttl_secs={blob_ttl_secs})",
+        "deltadrop-relay v{} listening on {bind_addr} (max_bytes={max_bytes}, ttl_secs={blob_ttl_secs}, trust_proxy={trust_proxy})",
         env!("CARGO_PKG_VERSION")
     );
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
     Ok(())
 }
 
@@ -287,7 +344,6 @@ mod tests {
     use deltadrop_common::{
         AdminUserInfo, AuthParamsResponse, CreateUserRequest, HasChunksRequest, HasChunksResponse,
         LoginRequest, LoginResponse, PutShareRequest, PutShareResponse, ShareRecord, UserRole,
-        GATE_HEADER,
     };
     use http_body_util::BodyExt;
     use tower::ServiceExt;
@@ -302,34 +358,39 @@ mod tests {
     fn client_derive(password: &str, salt_hex: &str) -> ([u8; 32], [u8; 32]) {
         let salt = deltadrop_common::decode_hex_32(salt_hex).unwrap();
         let mut master = [0u8; 32];
-        argon2::Argon2::default()
+        auth::pinned_argon2()
             .hash_password_into(password.as_bytes(), &salt[..16], &mut master)
             .unwrap();
         deltadrop_common::derive_auth_and_vault_keys(&master)
     }
 
     #[tokio::test]
-    async fn auth_gate_isolation_and_share_optimistic_concurrency() {
-        let (_dir, mut state) = test_state(1024 * 1024);
-        state.network_secret = Some("gate-123".to_string());
+    async fn auth_isolation_version_header_and_share_optimistic_concurrency() {
+        let (_dir, state) = test_state(1024 * 1024);
         {
             let db = state.db.lock().unwrap();
             seed_user_in_db(&db, "pauli", "hunter2", true).unwrap();
         }
         let app = build_router(state.clone());
 
-        // Missing gate header rejected
-        let blocked = app
+        // Healthz exposes server version header
+        let hz = app
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/v2/auth/params?username=pauli")
+                    .uri("/healthz")
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(blocked.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(hz.status(), StatusCode::OK);
+        assert_eq!(
+            hz.headers()
+                .get(SERVER_VERSION_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
 
         // Fetch salt & login
         let params_resp = app
@@ -337,7 +398,6 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/api/v2/auth/params?username=pauli")
-                    .header(GATE_HEADER, "gate-123")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -363,7 +423,6 @@ mod tests {
                 Request::builder()
                     .method(Method::POST)
                     .uri("/api/v2/auth/login")
-                    .header(GATE_HEADER, "gate-123")
                     .header("Content-Type", "application/json")
                     .body(Body::from(login_body))
                     .unwrap(),
@@ -375,6 +434,21 @@ mod tests {
             serde_json::from_slice(&login_resp.into_body().collect().await.unwrap().to_bytes())
                 .unwrap();
         assert_eq!(admin.role, UserRole::Admin);
+
+        // Path traversal attempt on admin_delete_user is rejected
+        let traversal = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/api/v2/admin/users/%2e%2e")
+                    .header("Authorization", format!("Bearer {}", admin.token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(traversal.status(), StatusCode::BAD_REQUEST);
 
         // Publish share v1
         let put1_body = serde_json::to_string(&PutShareRequest {
@@ -390,7 +464,6 @@ mod tests {
                 Request::builder()
                     .method(Method::PUT)
                     .uri("/api/v2/shares/my-unity-proj")
-                    .header(GATE_HEADER, "gate-123")
                     .header("Authorization", format!("Bearer {}", admin.token))
                     .header("Content-Type", "application/json")
                     .body(Body::from(put1_body))
@@ -417,7 +490,6 @@ mod tests {
                 Request::builder()
                     .method(Method::PUT)
                     .uri("/api/v2/shares/my-unity-proj")
-                    .header(GATE_HEADER, "gate-123")
                     .header("Authorization", format!("Bearer {}", admin.token))
                     .header("Content-Type", "application/json")
                     .body(Body::from(stale_body))
@@ -448,7 +520,6 @@ mod tests {
                 Request::builder()
                     .method(Method::POST)
                     .uri("/api/v2/admin/users")
-                    .header(GATE_HEADER, "gate-123")
                     .header("Authorization", format!("Bearer {}", admin.token))
                     .header("Content-Type", "application/json")
                     .body(Body::from(create_body))
@@ -475,7 +546,6 @@ mod tests {
                 Request::builder()
                     .method(Method::POST)
                     .uri("/api/v2/auth/login")
-                    .header(GATE_HEADER, "gate-123")
                     .header("Content-Type", "application/json")
                     .body(Body::from(alice_login_body))
                     .unwrap(),
@@ -500,7 +570,6 @@ mod tests {
                 Request::builder()
                     .method(Method::PUT)
                     .uri(format!("/api/v2/chunks/{cid}"))
-                    .header(GATE_HEADER, "gate-123")
                     .header("Authorization", format!("Bearer {}", admin.token))
                     .body(Body::from(vec![7u8; 64]))
                     .unwrap(),
@@ -514,7 +583,6 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/api/v2/shares")
-                    .header(GATE_HEADER, "gate-123")
                     .header("Authorization", format!("Bearer {}", alice.token))
                     .body(Body::empty())
                     .unwrap(),
@@ -532,7 +600,6 @@ mod tests {
                 Request::builder()
                     .method(Method::POST)
                     .uri("/api/v2/chunks/has")
-                    .header(GATE_HEADER, "gate-123")
                     .header("Authorization", format!("Bearer {}", alice.token))
                     .header("Content-Type", "application/json")
                     .body(Body::from(
@@ -574,7 +641,10 @@ mod tests {
             )
             .unwrap();
         }
-        assert_eq!(evict_lru_user_chunks(&state.db, &state.chunks_dir, 100), 1);
+        assert_eq!(
+            evict_lru_user_chunks(&state.db, &state.chunk_gc_lock, &state.chunks_dir, 100),
+            1
+        );
         assert!(!u_dir.join("c1.chk").exists());
         assert!(u_dir.join("c2.chk").exists());
     }

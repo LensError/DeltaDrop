@@ -28,18 +28,22 @@ use crate::crypto::{
 use crate::ignore_rules::{detect_project_ignore_patterns, write_ignore_file, IgnoreFilter};
 use crate::manifest::{
     load_in_folder_baseline, save_in_folder_baseline, write_hidden_file, BaselineEntry,
-    ConflictRow, LocalStateDb, SharedBaselineFile,
+    ConflictRow, LocalStateDb, ShareBaselineMeta, SharedBaselineFile,
 };
-use crate::relay_client::{normalize_relay_url, PutShareResult, RelayClient};
+use crate::relay_client::{
+    is_unauthorized_error, normalize_relay_url, PutShareResult, RelayClient,
+};
 use crate::updater::{self, UpdateStatus};
 
 const MAX_ACTIVITY: usize = 80;
 const CHUNK_WORKERS: usize = 4;
+const DOWNLOAD_CHUNK_BATCH: usize = CHUNK_WORKERS * 2;
 const MAX_CONFLICT_RETRIES: usize = 4;
 const SHARE_MARKER_FILE: &str = ".deltadrop-share";
 const STREAM_BUF_CAP: usize = 8 * 1024 * 1024;
 const LOCK_RETRY_DELAYS_MS: &[u64] = &[50, 150, 300];
 const LOCK_REQUEUE_DELAY: Duration = Duration::from_secs(3);
+const TOMBSTONE_PRUNE_AGE_MS: i64 = 30 * 24 * 3600 * 1000;
 
 #[derive(Debug, Clone)]
 pub struct DecryptedDeviceInfo {
@@ -104,9 +108,10 @@ pub struct UiSnapshot {
     pub device_name: String,
     pub relay_url: String,
     pub keep_unlocked: bool,
-    pub network_secret_set: bool,
     pub default_sync_root: PathBuf,
     pub auto_check_updates: bool,
+    pub server_version: Option<String>,
+    pub auto_restart_for_update: bool,
     pub relay_connected: bool,
     pub ws_connected: bool,
     pub relay_latency_ms: Option<u64>,
@@ -166,12 +171,10 @@ impl UiSnapshot {
             device_name: cfg.device_name.clone(),
             relay_url: cfg.relay_url.clone(),
             keep_unlocked: cfg.keep_unlocked,
-            network_secret_set: cfg
-                .network_secret
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty()),
             default_sync_root: cfg.default_sync_root.clone(),
             auto_check_updates: cfg.auto_check_updates,
+            server_version: None,
+            auto_restart_for_update: false,
             relay_connected: false,
             ws_connected: false,
             relay_latency_ms: None,
@@ -213,7 +216,6 @@ pub enum SyncCommand {
         password: String,
         device_name: String,
         keep_unlocked: bool,
-        network_secret: Option<String>,
     },
     SignOut,
     PublishLocalFolder {
@@ -246,7 +248,6 @@ pub enum SyncCommand {
         device_name: String,
         default_sync_root: PathBuf,
         keep_unlocked: bool,
-        network_secret: Option<String>,
         auto_check_updates: bool,
     },
     RefreshDevices,
@@ -264,7 +265,14 @@ pub enum SyncCommand {
         user_id: String,
         disabled: bool,
     },
+    AdminResetPassword {
+        user_id: String,
+        new_password: String,
+    },
     AdminDeleteUser(String),
+    ClearError,
+    ClearNotice,
+    ClearActivity,
     CheckUpdates,
     InstallUpdate,
     Shutdown,
@@ -296,7 +304,11 @@ impl SyncHandle {
     }
 }
 
-pub fn spawn_sync_engine(config: ClientConfig, config_path: PathBuf) -> SyncHandle {
+pub fn spawn_sync_engine(
+    config: ClientConfig,
+    config_path: PathBuf,
+    restarted: bool,
+) -> SyncHandle {
     let snapshot = Arc::new(RwLock::new(UiSnapshot::from_config(&config)));
     let waker: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
     let (tx, rx) = mpsc::channel();
@@ -306,7 +318,8 @@ pub fn spawn_sync_engine(config: ClientConfig, config_path: PathBuf) -> SyncHand
     std::thread::Builder::new()
         .name("deltadrop-sync".to_string())
         .spawn(move || {
-            let mut worker = SyncWorker::new(config, config_path, snap_clone, waker_clone);
+            let mut worker =
+                SyncWorker::new(config, config_path, snap_clone, waker_clone, restarted);
             worker.run(rx);
         })
         .expect("failed to spawn deltadrop-sync thread");
@@ -359,6 +372,8 @@ struct SyncWorker {
     config_path: PathBuf,
     db: LocalStateDb,
     vault_key: Option<[u8; 32]>,
+    restarted: bool,
+    auto_update_triggered: bool,
     snapshot: Arc<RwLock<UiSnapshot>>,
     waker: Arc<Mutex<Option<Waker>>>,
     ws: Option<WsClient>,
@@ -368,6 +383,7 @@ struct SyncWorker {
     watcher: Option<Debouncer<RecommendedWatcher>>,
     watch_rx: mpsc::Receiver<Vec<PathBuf>>,
     watched_roots: HashMap<String, PathBuf>,
+    ignore_filters: HashMap<String, IgnoreFilter>,
     dirty_shares: HashSet<String>,
     retry_shares: HashMap<String, Instant>,
     self_write_until: HashMap<String, Instant>,
@@ -375,7 +391,7 @@ struct SyncWorker {
     remote_manifests: HashMap<String, ShareManifest>,
     last_poll: Instant,
     global_paused: bool,
-    throughput: ThroughputTracker,
+    throughput: Arc<Mutex<ThroughputTracker>>,
 }
 
 impl SyncWorker {
@@ -384,6 +400,7 @@ impl SyncWorker {
         config_path: PathBuf,
         snapshot: Arc<RwLock<UiSnapshot>>,
         waker: Arc<Mutex<Option<Waker>>>,
+        restarted: bool,
     ) -> Self {
         let db_path = config.manifest_db_path.clone().unwrap_or_else(|| {
             config_path
@@ -416,6 +433,8 @@ impl SyncWorker {
             config_path,
             db,
             vault_key,
+            restarted,
+            auto_update_triggered: false,
             snapshot,
             waker,
             ws: None,
@@ -425,6 +444,7 @@ impl SyncWorker {
             watcher,
             watch_rx,
             watched_roots: HashMap::new(),
+            ignore_filters: HashMap::new(),
             dirty_shares: HashSet::new(),
             retry_shares: HashMap::new(),
             self_write_until: HashMap::new(),
@@ -432,11 +452,22 @@ impl SyncWorker {
             remote_manifests: HashMap::new(),
             last_poll: Instant::now() - Duration::from_secs(60),
             global_paused: false,
-            throughput: ThroughputTracker::new(),
+            throughput: Arc::new(Mutex::new(ThroughputTracker::new())),
         };
+        worker.rebuild_ignore_filters();
         worker.reconcile_watchers();
         worker.refresh_conflicts_snapshot();
         worker
+    }
+
+    fn rebuild_ignore_filters(&mut self) {
+        self.ignore_filters.clear();
+        for b in &self.config.shares {
+            self.ignore_filters.insert(
+                b.share_id.clone(),
+                IgnoreFilter::from_patterns(&b.local_path, &b.ignore_patterns),
+            );
+        }
     }
 
     fn wake_ui(&self) {
@@ -459,15 +490,103 @@ impl SyncWorker {
     }
 
     fn relay_client(&self) -> RelayClient {
-        RelayClient::new(
-            &self.config.relay_url,
-            &self.config.session_token,
-            self.config.network_secret.as_deref(),
-        )
+        RelayClient::new(&self.config.relay_url, &self.config.session_token)
+    }
+
+    fn handle_unauthorized(&mut self) {
+        if let Some(ws) = self.ws.take() {
+            let _ = ws.close();
+        }
+        self.config.session_token.clear();
+        self.config.vault_key_hex = None;
+        self.config.user_role = None;
+        self.vault_key = None;
+        let _ = save_config_atomic(&self.config_path, &self.config);
+        self.remote_records.clear();
+        self.remote_manifests.clear();
+        self.update_snapshot(|s| {
+            s.authenticated = false;
+            s.ws_connected = false;
+            s.relay_connected = false;
+            s.syncing_now = false;
+            s.last_error = Some("Session expired or revoked - please sign in again.".to_string());
+            s.push_activity("Session expired (HTTP 401); signed out", true);
+        });
+    }
+
+    fn check_server_version_and_auto_update(&mut self) {
+        if self.auto_update_triggered || self.config.relay_url.trim().is_empty() {
+            return;
+        }
+        let client = self.relay_client();
+        let Some(server_ver) = client.fetch_server_version() else {
+            return;
+        };
+        self.update_snapshot(|s| {
+            s.server_version = Some(server_ver.clone());
+        });
+        if !self.restarted && updater::is_newer_version(updater::current_version(), &server_ver) {
+            self.auto_update_triggered = true;
+            let snap = self.snapshot.clone();
+            let waker = self.waker.clone();
+            let srv = server_ver.clone();
+            self.update_snapshot(|s| {
+                s.update_status = UpdateStatus::Downloading(srv.clone());
+                s.last_notice = Some(format!(
+                    "Relay is newer (v{srv} > v{}): auto-updating client...",
+                    updater::current_version()
+                ));
+                s.push_activity(
+                    format!("Server v{srv} is newer than client v{}; auto-updating...", updater::current_version()),
+                    false,
+                );
+            });
+            std::thread::spawn(move || {
+                let res = match updater::check_for_updates() {
+                    Ok(UpdateStatus::Available {
+                        version,
+                        asset_url,
+                        asset_name,
+                        sums_url,
+                    }) => updater::download_and_stage_update(
+                        &version,
+                        &asset_url,
+                        &asset_name,
+                        &sums_url,
+                    ),
+                    Ok(other) => Ok(other),
+                    Err(e) => Err(e),
+                };
+                if let Ok(mut s) = snap.write() {
+                    match res {
+                        Ok(UpdateStatus::ReadyToRestart(v)) => {
+                            s.update_status = UpdateStatus::ReadyToRestart(v.clone());
+                            s.auto_restart_for_update = true;
+                            s.last_notice = Some(format!("Update {v} ready - restarting..."));
+                            s.push_activity(format!("Auto-update {v} staged; restarting"), false);
+                        }
+                        Ok(st) => {
+                            s.update_status = st;
+                        }
+                        Err(e) => {
+                            s.update_status = UpdateStatus::Error(e.clone());
+                            s.last_error = Some(format!("Auto-update failed: {e}"));
+                            s.push_activity(format!("Auto-update failed: {e}"), true);
+                        }
+                    }
+                }
+                if let Ok(g) = waker.lock() {
+                    if let Some(w) = g.as_ref() {
+                        w.wake();
+                    }
+                }
+            });
+        }
     }
 
     fn run(&mut self, cmd_rx: mpsc::Receiver<SyncCommand>) {
-        if self.config.auto_check_updates {
+        self.check_server_version_and_auto_update();
+        if self.config.auto_check_updates && !self.auto_update_triggered {
             self.spawn_update_check();
         }
         if self.is_authenticated() {
@@ -492,7 +611,12 @@ impl SyncWorker {
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
 
-            if let Some((up_bps, down_bps)) = self.throughput.sample() {
+            if let Some((up_bps, down_bps)) = self
+                .throughput
+                .lock()
+                .ok()
+                .and_then(|mut t| t.sample())
+            {
                 self.update_snapshot(|s| {
                     s.upload_bps = up_bps;
                     s.download_bps = down_bps;
@@ -545,7 +669,6 @@ impl SyncWorker {
                 password,
                 device_name,
                 keep_unlocked,
-                network_secret,
             } => {
                 let clean_url = normalize_relay_url(&relay_url);
                 let clean_name = if device_name.trim().is_empty() {
@@ -553,7 +676,7 @@ impl SyncWorker {
                 } else {
                     device_name.trim().to_string()
                 };
-                let client = RelayClient::new(&clean_url, "", network_secret.as_deref());
+                let client = RelayClient::new(&clean_url, "");
                 self.update_snapshot(|s| {
                     s.last_error = None;
                     s.last_notice = Some("Signing in...".to_string());
@@ -573,9 +696,6 @@ impl SyncWorker {
                         self.config.session_token = session.token;
                         self.config.vault_key_hex = Some(encode_hex(&session.vault_key));
                         self.config.keep_unlocked = keep_unlocked;
-                        self.config.network_secret = network_secret
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty());
                         self.vault_key = Some(session.vault_key);
                         let _ = save_config_atomic(&self.config_path, &self.config);
                         if let Some(ws) = self.ws.take() {
@@ -591,7 +711,6 @@ impl SyncWorker {
                             s.device_name = self.config.device_name.clone();
                             s.relay_url = self.config.relay_url.clone();
                             s.keep_unlocked = self.config.keep_unlocked;
-                            s.network_secret_set = self.config.network_secret.is_some();
                             s.relay_connected = true;
                             s.relay_latency_ms = Some(ms);
                             s.last_error = None;
@@ -601,6 +720,7 @@ impl SyncWorker {
                                 false,
                             );
                         });
+                        self.check_server_version_and_auto_update();
                         self.refresh_remote_state();
                         for b in &self.config.shares {
                             if !b.paused {
@@ -679,6 +799,7 @@ impl SyncWorker {
                 };
                 self.config.shares.push(binding);
                 let _ = save_config_atomic(&self.config_path, &self.config);
+                self.rebuild_ignore_filters();
                 self.reconcile_watchers();
                 self.rebuild_shares_snapshot();
                 self.update_snapshot(|s| {
@@ -728,6 +849,7 @@ impl SyncWorker {
                 let _ = ensure_share_marker(&target_path, &share_id);
                 self.config.shares.push(binding);
                 let _ = save_config_atomic(&self.config_path, &self.config);
+                self.rebuild_ignore_filters();
                 self.reconcile_watchers();
                 self.rebuild_shares_snapshot();
                 self.update_snapshot(|s| {
@@ -816,6 +938,7 @@ impl SyncWorker {
                     let _ = save_config_atomic(&self.config_path, &self.config);
                     self.dirty_shares.insert(share_id);
                 }
+                self.rebuild_ignore_filters();
                 self.rebuild_shares_snapshot();
                 self.update_snapshot(|s| {
                     s.last_notice = Some("Updated ignore rules".to_string());
@@ -927,29 +1050,34 @@ impl SyncWorker {
                 device_name,
                 default_sync_root,
                 keep_unlocked,
-                network_secret,
                 auto_check_updates,
             } => {
                 let clean_url = normalize_relay_url(&relay_url);
                 let url_changed = clean_url != self.config.relay_url;
+                let trimmed_name = device_name.trim().to_string();
+                let name_changed =
+                    !trimmed_name.is_empty() && trimmed_name != self.config.device_name;
                 self.config.relay_url = clean_url;
-                if !device_name.trim().is_empty() {
-                    self.config.device_name = device_name.trim().to_string();
+                if !trimmed_name.is_empty() {
+                    self.config.device_name = trimmed_name;
                 }
                 if !default_sync_root.as_os_str().is_empty() {
                     self.config.default_sync_root = default_sync_root;
                 }
                 self.config.keep_unlocked = keep_unlocked;
-                if let Some(sec) = network_secret {
-                    let trimmed = sec.trim().to_string();
-                    self.config.network_secret = if trimmed.is_empty() {
-                        None
-                    } else {
-                        Some(trimmed)
-                    };
-                }
                 self.config.auto_check_updates = auto_check_updates;
                 let _ = save_config_atomic(&self.config_path, &self.config);
+                if name_changed {
+                    if let Some(vk) = self.vault_key {
+                        let client = self.relay_client();
+                        let _ = client.update_device(
+                            &self.config.device_id,
+                            &self.config.device_name,
+                            &vk,
+                        );
+                        self.refresh_devices();
+                    }
+                }
                 if url_changed {
                     if let Some(ws) = self.ws.take() {
                         let _ = ws.close();
@@ -962,7 +1090,6 @@ impl SyncWorker {
                     s.device_name = self.config.device_name.clone();
                     s.default_sync_root = self.config.default_sync_root.clone();
                     s.keep_unlocked = self.config.keep_unlocked;
-                    s.network_secret_set = self.config.network_secret.is_some();
                     s.auto_check_updates = self.config.auto_check_updates;
                     s.last_notice = Some("Settings saved".to_string());
                 });
@@ -1049,6 +1176,23 @@ impl SyncWorker {
                     }),
                 }
             }
+            SyncCommand::AdminResetPassword {
+                user_id,
+                new_password,
+            } => {
+                let client = self.relay_client();
+                match client.admin_update_user(&user_id, None, Some(&new_password)) {
+                    Ok(()) => {
+                        self.update_snapshot(|s| {
+                            s.last_error = None;
+                            s.last_notice = Some("Password reset and active sessions revoked".to_string());
+                        });
+                    }
+                    Err(e) => self.update_snapshot(|s| {
+                        s.last_error = Some(e.to_string());
+                    }),
+                }
+            }
             SyncCommand::AdminDeleteUser(user_id) => {
                 let client = self.relay_client();
                 match client.admin_delete_user(&user_id) {
@@ -1061,6 +1205,15 @@ impl SyncWorker {
                         s.last_error = Some(e.to_string());
                     }),
                 }
+            }
+            SyncCommand::ClearError => {
+                self.update_snapshot(|s| s.last_error = None);
+            }
+            SyncCommand::ClearNotice => {
+                self.update_snapshot(|s| s.last_notice = None);
+            }
+            SyncCommand::ClearActivity => {
+                self.update_snapshot(|s| s.activity.clear());
             }
             SyncCommand::CheckUpdates => self.spawn_update_check(),
             SyncCommand::InstallUpdate => {
@@ -1163,7 +1316,6 @@ impl SyncWorker {
                     let auth = WsClientMsg::Auth {
                         token: self.config.session_token.clone(),
                         device_id: self.config.device_id.clone(),
-                        gate: self.config.network_secret.clone(),
                     };
                     if let (Some(ws), Ok(txt)) = (self.ws.as_ref(), serde_json::to_string(&auth)) {
                         let _ = ws.send_text(&txt);
@@ -1255,9 +1407,13 @@ impl SyncWorker {
                         if rel_str.is_empty() {
                             continue;
                         }
-                        let filter = IgnoreFilter::from_patterns(&b.local_path, &b.ignore_patterns);
                         let is_dir = changed_path.is_dir();
-                        if filter.should_sync(&rel_str, is_dir) {
+                        let should_sync = self
+                            .ignore_filters
+                            .get(&b.share_id)
+                            .map(|f| f.should_sync(&rel_str, is_dir))
+                            .unwrap_or(true);
+                        if should_sync {
                             self.dirty_shares.insert(b.share_id.clone());
                         }
                     }
@@ -1344,6 +1500,10 @@ impl SyncWorker {
                 self.refresh_devices();
             }
             Err(e) => {
+                if is_unauthorized_error(&e) {
+                    self.handle_unauthorized();
+                    return;
+                }
                 self.update_snapshot(|s| {
                     s.relay_connected = false;
                     s.push_activity(format!("Relay refresh failed: {e}"), true);
@@ -1360,7 +1520,7 @@ impl SyncWorker {
             let devices: Vec<DecryptedDeviceInfo> = raw_devices
                 .into_iter()
                 .map(|d: DeviceInfo| {
-                    let name = decrypt_device_name(vk, &d.encrypted_name, &d.device_id);
+                    let name = decrypt_device_name(vk, &d.device_id, &d.encrypted_name, &d.device_id);
                     let is_self = d.device_id == my_id;
                     DecryptedDeviceInfo {
                         device_id: d.device_id,
@@ -1516,15 +1676,23 @@ impl SyncWorker {
         );
 
         let client = self.relay_client();
-        let up_counter = self.throughput.upload_bytes.clone();
-        let down_counter = self.throughput.download_bytes.clone();
+        let (up_counter, down_counter) = {
+            let t = self.throughput.lock().unwrap_or_else(|e| e.into_inner());
+            (t.upload_bytes.clone(), t.download_bytes.clone())
+        };
+        let throughput_ref = self.throughput.clone();
         let snap_ref = self.snapshot.clone();
         let waker_ref = self.waker.clone();
         let sid_owned = share_id.to_string();
 
         let progress_cb = move |detail: &str, done: u64, total: u64| {
+            let sampled = throughput_ref.lock().ok().and_then(|mut t| t.sample());
             if let Ok(mut s) = snap_ref.write() {
                 s.syncing_now = true;
+                if let Some((up_bps, down_bps)) = sampled {
+                    s.upload_bps = up_bps;
+                    s.download_bps = down_bps;
+                }
                 if let Some(sh) = s.shares.iter_mut().find(|x| x.share_id == sid_owned) {
                     sh.state = ShareSyncState::Syncing;
                     sh.status_detail = detail.to_string();
@@ -1551,16 +1719,25 @@ impl SyncWorker {
             &progress_cb,
         );
 
-        // Suppress file-watcher echoes from our own downloaded files for 1.5s.
-        self.self_write_until
-            .insert(share_id.to_string(), Instant::now() + Duration::from_millis(1500));
+        // Only suppress file-watcher echoes if we actually wrote files locally.
+        if res.as_ref().is_ok_and(|o| o.downloaded_files > 0) {
+            self.self_write_until.insert(
+                share_id.to_string(),
+                Instant::now() + Duration::from_millis(800),
+            );
+        }
 
         // Persist updated ignore patterns if remote manifest changed them.
+        let mut ignore_changed = false;
         if let Some(cfg_b) = self.config.shares.iter_mut().find(|b| b.share_id == share_id) {
             if cfg_b.ignore_patterns != binding.ignore_patterns {
                 cfg_b.ignore_patterns = binding.ignore_patterns.clone();
                 let _ = save_config_atomic(&self.config_path, &self.config);
+                ignore_changed = true;
             }
+        }
+        if ignore_changed {
+            self.rebuild_ignore_filters();
         }
 
         match res {
@@ -1634,6 +1811,10 @@ impl SyncWorker {
                 self.refresh_conflicts_snapshot();
             }
             Err(e) => {
+                if is_unauthorized_error(&e) {
+                    self.handle_unauthorized();
+                    return;
+                }
                 let err_msg = e.to_string();
                 self.update_snapshot(|s| {
                     s.syncing_now = false;
@@ -1667,7 +1848,7 @@ impl SyncWorker {
         if chunk_ids.is_empty() || !binding.local_path.is_dir() {
             return;
         }
-        let wanted: HashSet<&str> = chunk_ids.iter().map(String::as_str).collect();
+        let mut remaining: HashSet<&str> = chunk_ids.iter().map(String::as_str).collect();
         let filter = IgnoreFilter::from_patterns(&binding.local_path, &binding.ignore_patterns);
         let Ok((local_files, _, _)) =
             scan_local_dir(&binding.local_path, &filter, &HashMap::new())
@@ -1677,17 +1858,29 @@ impl SyncWorker {
         let client = self.relay_client();
         let mut uploaded = 0usize;
         for rel in local_files.keys() {
+            if remaining.is_empty() {
+                break;
+            }
             let full = binding.local_path.join(rel);
-            let Ok(bytes) = fs::read(&full) else {
+            let Ok(streamed) = stream_chunk_file(&full, &vk) else {
                 continue;
             };
-            for slice in chunk_bytes(&bytes) {
-                let cid = compute_chunk_id(&vk, slice);
-                if wanted.contains(cid.as_str()) {
-                    if let Ok(ct) = encrypt_chunk(&vk, &self.config.user_id, &cid, slice) {
-                        if client.put_chunk(&cid, ct).is_ok() {
-                            uploaded += 1;
-                        }
+            for sc in streamed.chunks {
+                if !remaining.contains(sc.chunk_ref.chunk_id.as_str()) {
+                    continue;
+                }
+                let Ok(plain) = read_chunk_from_file(&full, sc.offset, sc.len) else {
+                    continue;
+                };
+                if compute_chunk_id(&vk, &plain) != sc.chunk_ref.chunk_id {
+                    continue;
+                }
+                if let Ok(ct) =
+                    encrypt_chunk(&vk, &self.config.user_id, &sc.chunk_ref.chunk_id, &plain)
+                {
+                    if client.put_chunk(&sc.chunk_ref.chunk_id, ct).is_ok() {
+                        remaining.remove(sc.chunk_ref.chunk_id.as_str());
+                        uploaded += 1;
                     }
                 }
             }
@@ -1719,7 +1912,35 @@ pub struct ShareSyncOutcome {
 struct LocalFileMeta {
     size: u64,
     mtime_ms: i64,
+    mode_bits: u32,
     blake3_hash: String,
+}
+
+fn read_mode_bits(meta: &fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o777
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        0
+    }
+}
+
+fn apply_mode_bits(path: &Path, mode_bits: u32) {
+    #[cfg(unix)]
+    {
+        if mode_bits != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode_bits & 0o777));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode_bits);
+    }
 }
 
 fn ensure_share_marker(root: &Path, share_id: &str) -> anyhow::Result<()> {
@@ -1937,6 +2158,7 @@ fn scan_dir_rec(
                 Err(e) => return Err(e.into()),
             };
             let size = meta.len();
+            let mode_bits = read_mode_bits(&meta);
             let mtime_ms = meta
                 .modified()
                 .ok()
@@ -1964,6 +2186,7 @@ fn scan_dir_rec(
                 LocalFileMeta {
                     size,
                     mtime_ms,
+                    mode_bits,
                     blake3_hash,
                 },
             );
@@ -1982,7 +2205,7 @@ fn hash_file_blake3(path: &Path) -> std::io::Result<String> {
 
 fn build_conflict_path(root: &Path, rel_path: &str, device_id: &str) -> PathBuf {
     let full = root.join(rel_path);
-    let stamp = now_ms() / 1000;
+    let stamp = now_ms();
     let short_dev: String = device_id
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
@@ -1993,11 +2216,26 @@ fn build_conflict_path(root: &Path, rel_path: &str, device_id: &str) -> PathBuf 
         .and_then(|s| s.to_str())
         .unwrap_or("file");
     let ext = full.extension().and_then(|e| e.to_str());
-    let conflict_name = match ext {
-        Some(e) => format!("{stem}.sync-conflict-{short_dev}-{stamp}.{e}"),
-        None => format!("{stem}.sync-conflict-{short_dev}-{stamp}"),
-    };
-    full.with_file_name(conflict_name)
+    for attempt in 0u32..100 {
+        let suffix = if attempt == 0 {
+            String::new()
+        } else {
+            format!("-{attempt}")
+        };
+        let conflict_name = match ext {
+            Some(e) => format!("{stem}.sync-conflict-{short_dev}-{stamp}{suffix}.{e}"),
+            None => format!("{stem}.sync-conflict-{short_dev}-{stamp}{suffix}"),
+        };
+        let candidate = full.with_file_name(conflict_name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    let fallback = format!(
+        "{stem}.sync-conflict-{short_dev}-{}",
+        Uuid::new_v4().simple()
+    );
+    full.with_file_name(fallback)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2018,8 +2256,19 @@ where
     let db_version = db.get_synced_version(&binding.share_id)?;
     if db_version > 0 {
         let marker_path = binding.local_path.join(SHARE_MARKER_FILE);
-        if !binding.local_path.is_dir() || !marker_path.is_file() {
+        if !binding.local_path.is_dir() {
             anyhow::bail!("Folder missing or drive unmounted");
+        }
+        if !marker_path.is_file() {
+            // Migrate v0.2.0 shares: seed marker if folder has files; abort if empty mount point.
+            let has_entries = fs::read_dir(&binding.local_path)
+                .map(|mut it| it.next().is_some())
+                .unwrap_or(false);
+            if has_entries {
+                ensure_share_marker(&binding.local_path, &binding.share_id)?;
+            } else {
+                anyhow::bail!("Folder missing or drive unmounted");
+            }
         }
     } else {
         fs::create_dir_all(&binding.local_path)?;
@@ -2047,17 +2296,33 @@ where
         };
 
         let in_folder = load_in_folder_baseline(&binding.local_path, &binding.share_id);
-        let (synced_version, baseline) = match in_folder {
-            Some(ref f) if f.synced_version >= db_version => {
-                (f.synced_version, f.entries.clone())
-            }
-            _ => (db_version, db.list_baseline(&binding.share_id)?),
+        let db_meta = db.get_share_meta(&binding.share_id)?;
+        let (synced_version, baseline, base_empty_dirs, base_ignore_patterns) = match in_folder {
+            Some(ref f) if f.synced_version >= db_version => (
+                f.synced_version,
+                f.entries.clone(),
+                f.empty_dirs.clone(),
+                f.ignore_patterns.clone(),
+            ),
+            _ => (
+                db_version,
+                db.list_baseline(&binding.share_id)?,
+                db_meta.empty_dirs,
+                db_meta.ignore_patterns,
+            ),
         };
 
-        // If we haven't synced this share yet and remote has ignore patterns, adopt them.
-        if synced_version == 0 {
-            if let Some(ref rm) = remote_manifest {
+        // 3-way reconciliation of ignore patterns: adopt remote updates when local didn't change.
+        if let Some(ref rm) = remote_manifest {
+            if synced_version == 0 {
                 if !rm.ignore_patterns.is_empty() && binding.ignore_patterns.is_empty() {
+                    binding.ignore_patterns = rm.ignore_patterns.clone();
+                    let _ = write_ignore_file(&binding.local_path, &binding.ignore_patterns);
+                }
+            } else {
+                let local_ignore_changed = binding.ignore_patterns != base_ignore_patterns;
+                let remote_ignore_changed = rm.ignore_patterns != base_ignore_patterns;
+                if remote_ignore_changed && !local_ignore_changed {
                     binding.ignore_patterns = rm.ignore_patterns.clone();
                     let _ = write_ignore_file(&binding.local_path, &binding.ignore_patterns);
                 }
@@ -2210,19 +2475,7 @@ where
             }
         }
 
-        // Apply local deletions first.
-        for rel in &to_delete_local {
-            let full = binding.local_path.join(rel);
-            if full.is_file() {
-                if let Err(e) = retry_on_lock(|| fs::remove_file(&full)) {
-                    if is_file_lock_error(&e) {
-                        skipped_locked.insert(rel.clone());
-                    }
-                }
-            }
-        }
-
-        // Download phase.
+        // Download phase (run local_by_hash rename/move copies BEFORE applying local deletions).
         let mut missing_chunks: Vec<String> = Vec::new();
         let mut incomplete_files: HashSet<String> = HashSet::new();
         if !to_download.is_empty() {
@@ -2249,6 +2502,7 @@ where
                         match retry_on_lock(|| fs::copy(existing_src, &dst)) {
                             Ok(_) => {
                                 set_mtime_ms(&dst, entry.mtime_ms);
+                                apply_mode_bits(&dst, entry.mode_bits);
                                 total_downloaded_files += 1;
                                 continue;
                             }
@@ -2263,51 +2517,73 @@ where
                 files_needing_net.push(entry.clone());
             }
 
-            // Collect unique chunks to fetch.
-            let mut unique_chunks: Vec<ChunkRef> = Vec::new();
-            let mut seen_cids: HashSet<String> = HashSet::new();
+            // Stream each file in bounded chunk windows (~32 MiB max RAM regardless of file size).
+            let mut missing_set: HashSet<String> = HashSet::new();
             for entry in &files_needing_net {
-                for c in &entry.chunks {
-                    if seen_cids.insert(c.chunk_id.clone()) {
-                        unique_chunks.push(c.clone());
-                    }
+                let dst = binding.local_path.join(&entry.rel_path);
+                if let Some(parent) = dst.parent() {
+                    fs::create_dir_all(parent)?;
                 }
-            }
+                let tmp_name = format!(".deltadrop-tmp-{}", Uuid::new_v4().simple());
+                let tmp_path = dst.with_file_name(tmp_name);
+                let mut f = File::create(&tmp_path)?;
+                let mut hasher = blake3::Hasher::new();
+                let mut file_incomplete = false;
 
-            let fetched_chunks: Mutex<HashMap<String, Vec<u8>>> = Mutex::new(HashMap::new());
-            let missing_cids: Mutex<Vec<String>> = Mutex::new(Vec::new());
-            let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
-            let next_idx = AtomicU64::new(0);
+                for batch in entry.chunks.chunks(DOWNLOAD_CHUNK_BATCH) {
+                    let batch_results: Mutex<Vec<Option<Vec<u8>>>> =
+                        Mutex::new(vec![None; batch.len()]);
+                    let batch_missing: Mutex<Vec<String>> = Mutex::new(Vec::new());
+                    let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+                    let next_idx = AtomicU64::new(0);
 
-            std::thread::scope(|s| {
-                let worker_count = CHUNK_WORKERS.min(unique_chunks.len().max(1));
-                for _ in 0..worker_count {
-                    s.spawn(|| loop {
-                        let idx = next_idx.fetch_add(1, Ordering::Relaxed) as usize;
-                        if idx >= unique_chunks.len() {
-                            break;
-                        }
-                        let cref = &unique_chunks[idx];
-                        match client.get_chunk(&cref.chunk_id) {
-                            Ok(Some(ct)) => {
-                                let ct_len = ct.len() as u64;
-                                if let Some(counter) = download_counter {
-                                    counter.fetch_add(ct_len, Ordering::Relaxed);
+                    std::thread::scope(|s| {
+                        let worker_count = CHUNK_WORKERS.min(batch.len().max(1));
+                        for _ in 0..worker_count {
+                            s.spawn(|| loop {
+                                let idx = next_idx.fetch_add(1, Ordering::Relaxed) as usize;
+                                if idx >= batch.len() {
+                                    break;
                                 }
-                                match decrypt_chunk(
-                                    vault_key,
-                                    user_id,
-                                    &cref.chunk_id,
-                                    &ct,
-                                    cref.raw_size,
-                                ) {
-                                    Ok(plain) => {
-                                        let done = done_down
-                                            .fetch_add(cref.raw_size, Ordering::Relaxed)
-                                            + cref.raw_size;
-                                        on_progress("Downloading chunks...", done, total_down_bytes);
-                                        if let Ok(mut map) = fetched_chunks.lock() {
-                                            map.insert(cref.chunk_id.clone(), plain);
+                                let cref = &batch[idx];
+                                match client.get_chunk(&cref.chunk_id) {
+                                    Ok(Some(ct)) => {
+                                        let ct_len = ct.len() as u64;
+                                        if let Some(counter) = download_counter {
+                                            counter.fetch_add(ct_len, Ordering::Relaxed);
+                                        }
+                                        match decrypt_chunk(
+                                            vault_key,
+                                            user_id,
+                                            &cref.chunk_id,
+                                            &ct,
+                                            cref.raw_size,
+                                        ) {
+                                            Ok(plain) => {
+                                                let done = done_down
+                                                    .fetch_add(cref.raw_size, Ordering::Relaxed)
+                                                    + cref.raw_size;
+                                                on_progress(
+                                                    "Downloading chunks...",
+                                                    done,
+                                                    total_down_bytes,
+                                                );
+                                                if let Ok(mut slots) = batch_results.lock() {
+                                                    slots[idx] = Some(plain);
+                                                }
+                                            }
+                                            Err(e) => {
+                                                if let Ok(mut err) = first_err.lock() {
+                                                    if err.is_none() {
+                                                        *err = Some(e);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Ok(None) => {
+                                        if let Ok(mut miss) = batch_missing.lock() {
+                                            miss.push(cref.chunk_id.clone());
                                         }
                                     }
                                     Err(e) => {
@@ -2318,52 +2594,44 @@ where
                                         }
                                     }
                                 }
-                            }
-                            Ok(None) => {
-                                if let Ok(mut miss) = missing_cids.lock() {
-                                    miss.push(cref.chunk_id.clone());
-                                }
-                            }
-                            Err(e) => {
-                                if let Ok(mut err) = first_err.lock() {
-                                    if err.is_none() {
-                                        *err = Some(e);
-                                    }
-                                }
-                            }
+                            });
                         }
                     });
+
+                    if let Some(err) = first_err.into_inner().unwrap_or(None) {
+                        drop(f);
+                        let _ = fs::remove_file(&tmp_path);
+                        return Err(err);
+                    }
+                    let miss_list = batch_missing.into_inner().unwrap_or_default();
+                    if !miss_list.is_empty() {
+                        for cid in miss_list {
+                            missing_set.insert(cid);
+                        }
+                        file_incomplete = true;
+                        break;
+                    }
+                    let slots = batch_results.into_inner().unwrap_or_default();
+                    for slot in slots {
+                        let Some(bytes) = slot else {
+                            file_incomplete = true;
+                            break;
+                        };
+                        f.write_all(&bytes)?;
+                        hasher.update(&bytes);
+                    }
+                    if file_incomplete {
+                        break;
+                    }
                 }
-            });
 
-            if let Some(err) = first_err.into_inner().unwrap_or(None) {
-                return Err(err);
-            }
-            missing_chunks = missing_cids.into_inner().unwrap_or_default();
-            let chunk_map = fetched_chunks.into_inner().unwrap_or_default();
-
-            for entry in &files_needing_net {
-                let all_present = entry
-                    .chunks
-                    .iter()
-                    .all(|c| chunk_map.contains_key(&c.chunk_id));
-                if !all_present {
+                if file_incomplete {
+                    drop(f);
+                    let _ = fs::remove_file(&tmp_path);
                     incomplete_files.insert(entry.rel_path.clone());
                     continue;
                 }
-                let dst = binding.local_path.join(&entry.rel_path);
-                if let Some(parent) = dst.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                let tmp_name = format!(".deltadrop-tmp-{}", Uuid::new_v4().simple());
-                let tmp_path = dst.with_file_name(tmp_name);
-                let mut f = File::create(&tmp_path)?;
-                let mut hasher = blake3::Hasher::new();
-                for cref in &entry.chunks {
-                    let bytes = &chunk_map[&cref.chunk_id];
-                    f.write_all(bytes)?;
-                    hasher.update(bytes);
-                }
+
                 f.sync_all()?;
                 drop(f);
                 let actual_hash = hasher.finalize().to_hex().to_string();
@@ -2372,6 +2640,7 @@ where
                     anyhow::bail!("Hash mismatch after downloading '{}'", entry.rel_path);
                 }
                 set_mtime_ms(&tmp_path, entry.mtime_ms);
+                apply_mode_bits(&tmp_path, entry.mode_bits);
                 let replace_res = retry_on_lock(|| {
                     if dst.exists() {
                         fs::remove_file(&dst)?;
@@ -2393,6 +2662,7 @@ where
                 }
             }
 
+            missing_chunks = missing_set.into_iter().collect();
             if !missing_chunks.is_empty() {
                 let _ = client.request_reseed(
                     &binding.share_id,
@@ -2402,22 +2672,70 @@ where
             }
         }
 
-        // Sync empty directories.
-        let mut merged_empty_dirs: BTreeSet<String> = local_empty_dirs.clone();
-        if let Some(ref rm) = remote_manifest {
-            for dir_rel in &rm.empty_dirs {
-                if filter.should_sync(dir_rel, true) {
-                    let full = binding.local_path.join(dir_rel);
-                    if !full.exists() {
-                        let _ = fs::create_dir_all(&full);
+        // Apply local deletions AFTER local_by_hash rename/move copies.
+        for rel in &to_delete_local {
+            let full = binding.local_path.join(rel);
+            if full.is_file() {
+                if let Err(e) = retry_on_lock(|| fs::remove_file(&full)) {
+                    if is_file_lock_error(&e) {
+                        skipped_locked.insert(rel.clone());
                     }
-                    merged_empty_dirs.insert(dir_rel.clone());
                 }
             }
-            let remote_dir_set: BTreeSet<String> = rm.empty_dirs.iter().cloned().collect();
-            if merged_empty_dirs != remote_dir_set {
-                need_push_manifest = true;
+        }
+
+        // 3-way sync for empty directories (propagates both additions and deletions).
+        let base_dir_set: BTreeSet<String> = base_empty_dirs.into_iter().collect();
+        let remote_dir_set: BTreeSet<String> = remote_manifest
+            .as_ref()
+            .map(|rm| rm.empty_dirs.iter().cloned().collect())
+            .unwrap_or_default();
+        let mut all_empty_dirs: BTreeSet<String> = BTreeSet::new();
+        all_empty_dirs.extend(local_empty_dirs.iter().cloned());
+        all_empty_dirs.extend(base_dir_set.iter().cloned());
+        all_empty_dirs.extend(remote_dir_set.iter().cloned());
+
+        let mut merged_empty_dirs: BTreeSet<String> = BTreeSet::new();
+        for dir_rel in all_empty_dirs {
+            if !filter.should_sync(&dir_rel, true) {
+                continue;
             }
+            let in_local = local_empty_dirs.contains(&dir_rel);
+            let in_base = base_dir_set.contains(&dir_rel);
+            let in_remote = remote_dir_set.contains(&dir_rel);
+            match (in_local, in_remote) {
+                (true, true) => {
+                    merged_empty_dirs.insert(dir_rel);
+                }
+                (true, false) => {
+                    if in_base {
+                        // Deleted remotely: remove locally if still empty.
+                        let full = binding.local_path.join(&dir_rel);
+                        let _ = fs::remove_dir(&full);
+                    } else {
+                        // Added locally: keep and push.
+                        merged_empty_dirs.insert(dir_rel);
+                        need_push_manifest = true;
+                    }
+                }
+                (false, true) => {
+                    if in_base {
+                        // Deleted locally: omit from merged_empty_dirs and push removal.
+                        need_push_manifest = true;
+                    } else {
+                        // Added remotely: create locally.
+                        let full = binding.local_path.join(&dir_rel);
+                        if !full.exists() {
+                            let _ = fs::create_dir_all(&full);
+                        }
+                        merged_empty_dirs.insert(dir_rel);
+                    }
+                }
+                (false, false) => {}
+            }
+        }
+        if remote_manifest.is_some() && merged_empty_dirs != remote_dir_set {
+            need_push_manifest = true;
         }
 
         // Upload phase (streaming FastCDC chunking + bounded memory).
@@ -2449,6 +2767,7 @@ where
                 let meta = local_files.get(rel).cloned().unwrap_or(LocalFileMeta {
                     size: streamed.size,
                     mtime_ms: now_ms(),
+                    mode_bits: 0,
                     blake3_hash: streamed.blake3_hash.clone(),
                 });
                 let mut refs = Vec::with_capacity(streamed.chunks.len());
@@ -2471,7 +2790,7 @@ where
                         rel_path: rel.clone(),
                         size: streamed.size,
                         mtime_ms: meta.mtime_ms,
-                        mode_bits: 0,
+                        mode_bits: meta.mode_bits,
                         blake3_hash: streamed.blake3_hash,
                         rev: prev_rev.saturating_add(1),
                         deleted: false,
@@ -2526,6 +2845,13 @@ where
                                     continue;
                                 }
                             };
+                            // Guard against file mutation between pass 1 chunking and pass 2 read.
+                            if compute_chunk_id(vault_key, &plain) != *cid {
+                                if let Ok(mut lc) = locked_cids.lock() {
+                                    lc.push(cid.clone());
+                                }
+                                continue;
+                            }
                             match encrypt_chunk(vault_key, user_id, cid, &plain).and_then(|ct| {
                                 let ct_len = ct.len() as u64;
                                 client.put_chunk(cid, ct)?;
@@ -2583,18 +2909,26 @@ where
         total_skipped_locked += skipped_locked.len();
 
         // Push updated manifest if anything changed locally.
+        let now = now_ms();
         let owner_device_id = remote_manifest
             .as_ref()
             .map(|m| m.owner_device_id.clone())
             .unwrap_or_else(|| device_id.to_string());
+        let empty_dirs_vec: Vec<String> = merged_empty_dirs.into_iter().collect();
         let final_version = if need_push_manifest {
+            let prune_cutoff = now.saturating_sub(TOMBSTONE_PRUNE_AGE_MS);
+            let files_to_push: Vec<ManifestFileEntry> = merged_files
+                .values()
+                .filter(|f| !f.deleted || f.mtime_ms >= prune_cutoff)
+                .cloned()
+                .collect();
             let manifest = ShareManifest {
                 share_id: binding.share_id.clone(),
                 name: binding.name.clone(),
                 owner_device_id: owner_device_id.clone(),
                 ignore_patterns: binding.ignore_patterns.clone(),
-                files: merged_files.values().cloned().collect(),
-                empty_dirs: merged_empty_dirs.into_iter().collect(),
+                files: files_to_push,
+                empty_dirs: empty_dirs_vec.clone(),
             };
             let enc_manifest = encrypt_manifest(vault_key, user_id, &manifest)?;
             let req = PutShareRequest {
@@ -2644,7 +2978,6 @@ where
                 new_baseline.insert(rel.clone(), old.clone());
             }
         }
-        let now = now_ms();
         db.replace_baseline(&binding.share_id, &new_baseline)?;
         let saved_version = if missing_chunks.is_empty() {
             db.set_synced_version(&binding.share_id, final_version, now)?;
@@ -2652,6 +2985,13 @@ where
         } else {
             synced_version
         };
+        let _ = db.set_share_meta(
+            &binding.share_id,
+            &ShareBaselineMeta {
+                empty_dirs: empty_dirs_vec.clone(),
+                ignore_patterns: binding.ignore_patterns.clone(),
+            },
+        );
         let _ = ensure_share_marker(&binding.local_path, &binding.share_id);
         let _ = save_in_folder_baseline(
             &binding.local_path,
@@ -2660,6 +3000,8 @@ where
                 synced_version: saved_version,
                 last_sync_ms: now,
                 entries: new_baseline,
+                empty_dirs: empty_dirs_vec,
+                ignore_patterns: binding.ignore_patterns.clone(),
             },
         );
 
@@ -2678,6 +3020,7 @@ where
     anyhow::bail!("Sync loop exhausted retries")
 }
 
+#[cfg(test)]
 fn chunk_bytes(buf: &[u8]) -> Vec<&[u8]> {
     if buf.is_empty() {
         return Vec::new();
@@ -2747,18 +3090,18 @@ mod tests {
         let (_rt, url, _relay_dir) = start_test_relay();
 
         // Host signs in
-        let host_auth = RelayClient::new(&url, "", None)
+        let host_auth = RelayClient::new(&url, "")
             .login_zero_knowledge("admin", "test-password-123", "host-pc", "Main PC")
             .unwrap()
             .0;
-        let host_client = RelayClient::new(&url, &host_auth.token, None);
+        let host_client = RelayClient::new(&url, &host_auth.token);
 
         // Laptop signs in as same user
-        let laptop_auth = RelayClient::new(&url, "", None)
+        let laptop_auth = RelayClient::new(&url, "")
             .login_zero_knowledge("admin", "test-password-123", "laptop-pc", "Travel Laptop")
             .unwrap()
             .0;
-        let laptop_client = RelayClient::new(&url, &laptop_auth.token, None);
+        let laptop_client = RelayClient::new(&url, &laptop_auth.token);
 
         // Host creates a Unity + Rust project folder
         let host_root = tempfile::tempdir().unwrap();
@@ -2885,17 +3228,17 @@ mod tests {
     fn e2e_concurrent_offline_edits_preserve_conflict_backup() {
         let (_rt, url, _relay_dir) = start_test_relay();
 
-        let host_auth = RelayClient::new(&url, "", None)
+        let host_auth = RelayClient::new(&url, "")
             .login_zero_knowledge("admin", "test-password-123", "host-pc", "Main PC")
             .unwrap()
             .0;
-        let host_client = RelayClient::new(&url, &host_auth.token, None);
+        let host_client = RelayClient::new(&url, &host_auth.token);
 
-        let laptop_auth = RelayClient::new(&url, "", None)
+        let laptop_auth = RelayClient::new(&url, "")
             .login_zero_knowledge("admin", "test-password-123", "laptop-pc", "Laptop")
             .unwrap()
             .0;
-        let laptop_client = RelayClient::new(&url, &laptop_auth.token, None);
+        let laptop_client = RelayClient::new(&url, &laptop_auth.token);
 
         let dir_a = tempfile::tempdir().unwrap();
         let dir_b = tempfile::tempdir().unwrap();
@@ -2947,11 +3290,11 @@ mod tests {
     #[test]
     fn unmounted_drive_guard_aborts_without_pushing_tombstones() {
         let (_rt, url, _relay_dir) = start_test_relay();
-        let auth = RelayClient::new(&url, "", None)
+        let auth = RelayClient::new(&url, "")
             .login_zero_knowledge("admin", "test-password-123", "pc-1", "PC1")
             .unwrap()
             .0;
-        let client = RelayClient::new(&url, &auth.token, None);
+        let client = RelayClient::new(&url, &auth.token);
 
         let root = tempfile::tempdir().unwrap();
         let folder = root.path().join("MountDrive");
@@ -2983,7 +3326,28 @@ mod tests {
         assert_eq!(out.version, 1);
         assert!(folder.join(SHARE_MARKER_FILE).is_file());
 
-        // Simulate unmounted drive: remove marker and/or folder.
+        // Simulate unmounted empty mount point (empty dir exists, no files, no marker, no baseline).
+        fs::remove_dir_all(&folder).unwrap();
+        fs::create_dir_all(&folder).unwrap();
+
+        let err_empty = sync_share_once(
+            &client,
+            &mut db,
+            &auth.vault_key,
+            &auth.user_id,
+            "pc-1",
+            &mut binding,
+            None,
+            None,
+            &noop,
+        )
+        .unwrap_err();
+        assert!(
+            err_empty.to_string().contains("Folder missing or drive unmounted"),
+            "unexpected error: {err_empty}"
+        );
+
+        // Simulate unmounted drive: remove folder completely.
         fs::remove_dir_all(&folder).unwrap();
 
         let err = sync_share_once(
@@ -3050,21 +3414,21 @@ mod tests {
     #[test]
     fn shared_in_folder_baseline_prevents_dual_boot_false_conflict() {
         let (_rt, url, _relay_dir) = start_test_relay();
-        let win_auth = RelayClient::new(&url, "", None)
+        let win_auth = RelayClient::new(&url, "")
             .login_zero_knowledge("admin", "test-password-123", "win-pc", "Windows")
             .unwrap()
             .0;
-        let win_client = RelayClient::new(&url, &win_auth.token, None);
-        let lin_auth = RelayClient::new(&url, "", None)
+        let win_client = RelayClient::new(&url, &win_auth.token);
+        let lin_auth = RelayClient::new(&url, "")
             .login_zero_knowledge("admin", "test-password-123", "lin-pc", "Linux")
             .unwrap()
             .0;
-        let lin_client = RelayClient::new(&url, &lin_auth.token, None);
-        let lap_auth = RelayClient::new(&url, "", None)
+        let lin_client = RelayClient::new(&url, &lin_auth.token);
+        let lap_auth = RelayClient::new(&url, "")
             .login_zero_knowledge("admin", "test-password-123", "lap-pc", "Laptop")
             .unwrap()
             .0;
-        let lap_client = RelayClient::new(&url, &lap_auth.token, None);
+        let lap_client = RelayClient::new(&url, &lap_auth.token);
 
         let shared_part = tempfile::tempdir().unwrap();
         let shared_dir = shared_part.path().join("Project");

@@ -47,24 +47,44 @@ install_update_helper() {
   cat > "$tmp_helper" <<'HELPEREOF'
 #!/usr/bin/env bash
 set -euo pipefail
+MODE="${1:-manual}"
 REPO="${DELTADROP_GITHUB_REPO:-LensError/DeltaDrop}"
 ARCH="$(uname -m)"
 ASSET="deltadrop-relay-linux-${ARCH}"
 BASE_URL="https://github.com/${REPO}/releases/latest/download"
-echo "Downloading ${ASSET} from ${REPO}..."
-curl -fSL "${BASE_URL}/${ASSET}" -o /tmp/deltadrop-relay.new
-curl -fSL "${BASE_URL}/${ASSET}.sha256" -o /tmp/deltadrop-relay.sha256
-EXPECTED="$(awk '{print $1}' /tmp/deltadrop-relay.sha256)"
-ACTUAL="$(sha256sum /tmp/deltadrop-relay.new | awk '{print $1}')"
+TARGET="/usr/local/bin/deltadrop-relay"
+
+TMP_DIR="$(mktemp -d /tmp/deltadrop-update-XXXXXX)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+# Fast checksum probe: skip download if installed binary already matches latest release.
+curl -fsSL --connect-timeout 8 --max-time 15 "${BASE_URL}/${ASSET}.sha256" -o "${TMP_DIR}/asset.sha256"
+EXPECTED="$(awk '{print $1}' "${TMP_DIR}/asset.sha256")"
+if [[ -f "$TARGET" ]]; then
+  CURRENT="$(sha256sum "$TARGET" | awk '{print $1}')"
+  if [[ "$CURRENT" == "$EXPECTED" ]]; then
+    if [[ "$MODE" != "--prestart" ]]; then
+      echo "deltadrop-relay is already up to date (${CURRENT:0:12})."
+    fi
+    exit 0
+  fi
+fi
+
+echo "Updating ${ASSET} from ${REPO}..."
+curl -fsSL --connect-timeout 10 --max-time 120 "${BASE_URL}/${ASSET}" -o "${TMP_DIR}/deltadrop-relay.new"
+ACTUAL="$(sha256sum "${TMP_DIR}/deltadrop-relay.new" | awk '{print $1}')"
 if [[ "$EXPECTED" != "$ACTUAL" ]]; then
-  echo "Error: SHA256 mismatch!" >&2
-  rm -f /tmp/deltadrop-relay.new /tmp/deltadrop-relay.sha256
+  echo "Error: SHA256 mismatch! expected=${EXPECTED} actual=${ACTUAL}" >&2
   exit 1
 fi
-install -m 0755 /tmp/deltadrop-relay.new /usr/local/bin/deltadrop-relay
-rm -f /tmp/deltadrop-relay.new /tmp/deltadrop-relay.sha256
-systemctl restart deltadrop-relay
-systemctl status deltadrop-relay --no-pager
+install -m 0755 "${TMP_DIR}/deltadrop-relay.new" "${TARGET}.new"
+mv -f "${TARGET}.new" "$TARGET"
+echo "Updated ${TARGET} (${ACTUAL:0:12})."
+
+if [[ "$MODE" != "--prestart" ]]; then
+  systemctl restart deltadrop-relay
+  systemctl status deltadrop-relay --no-pager
+fi
 HELPEREOF
   pct push "$ctid" "$tmp_helper" /usr/local/bin/deltadrop-update --perms 0755
   rm -f "$tmp_helper"
@@ -88,8 +108,15 @@ if [[ "${1:-}" == "--update" ]]; then
   fi
   echo "Upgrading deltadrop-relay inside LXC $UPDATE_CTID..."
   pct push "$UPDATE_CTID" "$BIN_PATH" /usr/local/bin/deltadrop-relay.new --perms 0755
-  pct exec "$UPDATE_CTID" -- mv /usr/local/bin/deltadrop-relay.new /usr/local/bin/deltadrop-relay
+  pct exec "$UPDATE_CTID" -- mv -f /usr/local/bin/deltadrop-relay.new /usr/local/bin/deltadrop-relay
   install_update_helper "$UPDATE_CTID"
+  pct exec "$UPDATE_CTID" -- bash -c '
+    UNIT=/etc/systemd/system/deltadrop-relay.service
+    if [[ -f "$UNIT" ]] && ! grep -q "deltadrop-update --prestart" "$UNIT"; then
+      sed -i "/^ExecStart=/i ExecStartPre=+-/usr/local/bin/deltadrop-update --prestart" "$UNIT"
+      systemctl daemon-reload
+    fi
+  '
   pct exec "$UPDATE_CTID" -- systemctl restart deltadrop-relay.service
   [[ -n "$TMP_BIN" ]] && rm -f "$TMP_BIN"
   echo "Upgrade complete. Status:"
@@ -103,20 +130,6 @@ prompt_default() {
   local val
   read -r -p "$prompt [$default]: " val
   echo "${val:-$default}"
-}
-
-parse_size_to_bytes() {
-  local raw="${1^^}"
-  if [[ "$raw" =~ ^([0-9]+)G$ ]]; then
-    echo $(( ${BASH_REMATCH[1]} * 1024 * 1024 * 1024 ))
-  elif [[ "$raw" =~ ^([0-9]+)M$ ]]; then
-    echo $(( ${BASH_REMATCH[1]} * 1024 * 1024 ))
-  elif [[ "$raw" =~ ^[0-9]+$ ]]; then
-    echo "$raw"
-  else
-    echo "Error: invalid size '$1' (use e.g. 5G, 512M, or bytes)" >&2
-    exit 1
-  fi
 }
 
 echo "=== DeltaDrop Relay - Proxmox LXC Setup ==="
@@ -134,7 +147,7 @@ echo ""
 DEFAULT_POOL="$(pvesm status | awk 'NR>1 && $2 != "dir" {print $1; exit} NR>1 {print $1; exit}')"
 DEFAULT_POOL="${DEFAULT_POOL:-local-lvm}"
 STORAGE_POOL="$(prompt_default "Rootfs storage pool" "$DEFAULT_POOL")"
-DISK_SIZE="$(prompt_default "Rootfs disk size (GB, e.g. 8)" "8")"
+DISK_SIZE="$(prompt_default "Rootfs disk size (GB, e.g. 24)" "24")"
 DISK_SIZE="${DISK_SIZE%G}"
 
 RAM_MB="$(prompt_default "Memory (MB)" "512")"
@@ -153,8 +166,9 @@ else
   NET0="name=eth0,bridge=${BRIDGE},ip=dhcp"
 fi
 
+DEFAULT_CACHE_GB=$(( DISK_SIZE > 4 ? DISK_SIZE - 4 : 2 ))
 RELAY_PORT="$(prompt_default "Relay HTTP bind port" "8787")"
-MAX_CACHE_GB="$(prompt_default "Max ephemeral cache quota in GB (MAX_CACHE_GB)" "50")"
+MAX_CACHE_GB="$(prompt_default "Max ephemeral cache quota in GB (MAX_CACHE_GB)" "$DEFAULT_CACHE_GB")"
 CHUNK_TTL_HOURS="$(prompt_default "Chunk TTL in hours (CHUNK_TTL_HOURS)" "72")"
 
 echo ""
@@ -165,9 +179,6 @@ if [[ -z "$ADMIN_PASS" ]]; then
   echo "Error: admin password cannot be empty." >&2
   exit 1
 fi
-
-echo ""
-RELAY_NETWORK_SECRET="$(prompt_default "Optional RELAY_NETWORK_SECRET (leave blank to disable)" "")"
 
 echo ""
 echo "Select ingress mode:"
@@ -203,6 +214,14 @@ DEPLOY_MODE="$(prompt_default "Choose deployment method (1 or 2)" "1")"
 
 PREBUILT_BIN=""
 DOWNLOADED_TMP=""
+TAR_TMP=""
+ENV_TMP=""
+UNIT_TMP=""
+CADDY_TMP=""
+PASS_TMP=""
+CF_TMP=""
+trap 'rm -f "${DOWNLOADED_TMP:-}" "${TAR_TMP:-}" "${ENV_TMP:-}" "${UNIT_TMP:-}" "${CADDY_TMP:-}" "${PASS_TMP:-}" "${CF_TMP:-}"' EXIT
+
 SRC_DIR=""
 if [[ "$DEPLOY_MODE" == "1" ]]; then
   PREBUILT_BIN="$(prompt_default "Local binary path (leave blank to download latest GitHub Release)" "")"
@@ -283,7 +302,6 @@ else
   TAR_TMP="$(mktemp /tmp/deltadrop-src-XXXXXX.tar.gz)"
   tar --exclude='./target' --exclude='./.git' -czf "$TAR_TMP" -C "$SRC_DIR" .
   pct push "$CTID" "$TAR_TMP" /tmp/deltadrop-src.tar.gz
-  rm -f "$TAR_TMP"
   pct exec "$CTID" -- bash -c "
     set -e
     mkdir -p /tmp/deltadrop-build
@@ -299,26 +317,35 @@ else
 fi
 
 BIND_HOST="0.0.0.0"
+TRUST_PROXY="0"
 if [[ "$INGRESS_MODE" == "2" || "$INGRESS_MODE" == "3" ]]; then
   BIND_HOST="127.0.0.1"
+  TRUST_PROXY="1"
 fi
 
 ENV_TMP="$(mktemp)"
 UNIT_TMP="$(mktemp)"
 CADDY_TMP="$(mktemp)"
-trap 'rm -f "$ENV_TMP" "$UNIT_TMP" "$CADDY_TMP"' EXIT
+PASS_TMP="$(mktemp)"
 
 cat > "$ENV_TMP" <<EOF
 DELTADROP_BIND=${BIND_HOST}:${RELAY_PORT}
 DELTADROP_DATA_DIR=/var/lib/deltadrop
 MAX_CACHE_GB=${MAX_CACHE_GB}
 CHUNK_TTL_HOURS=${CHUNK_TTL_HOURS}
-RELAY_NETWORK_SECRET=${RELAY_NETWORK_SECRET}
+DELTADROP_TRUST_PROXY=${TRUST_PROXY}
+DELTADROP_GITHUB_REPO=${GITHUB_REPO}
 RUST_LOG=deltadrop_relay=info
 EOF
 pct push "$CTID" "$ENV_TMP" /etc/deltadrop/relay.env --perms 0600
 
-pct exec "$CTID" -- su -s /bin/sh deltadrop -c "DELTADROP_DATA_DIR=/var/lib/deltadrop /usr/local/bin/deltadrop-relay user create --username '${ADMIN_USER}' --password '${ADMIN_PASS}' --admin"
+# Create initial admin account safely via stdin/file (no shell interpolation of password).
+printf '%s' "$ADMIN_PASS" > "$PASS_TMP"
+pct push "$CTID" "$PASS_TMP" /tmp/dd-init-pw --perms 0600
+pct exec "$CTID" -- chown deltadrop:deltadrop /tmp/dd-init-pw
+pct exec "$CTID" -- env DELTADROP_DATA_DIR=/var/lib/deltadrop DELTADROP_ADMIN_USER="$ADMIN_USER" \
+  su -s /bin/sh deltadrop -c '/usr/local/bin/deltadrop-relay user create --password-stdin --admin < /tmp/dd-init-pw'
+pct exec "$CTID" -- rm -f /tmp/dd-init-pw
 
 cat > "$UNIT_TMP" <<EOF
 [Unit]
@@ -331,6 +358,7 @@ Type=simple
 User=deltadrop
 Group=deltadrop
 EnvironmentFile=/etc/deltadrop/relay.env
+ExecStartPre=+-/usr/local/bin/deltadrop-update --prestart
 ExecStart=/usr/local/bin/deltadrop-relay
 Restart=on-failure
 RestartSec=3
@@ -368,13 +396,19 @@ EOF
   RELAY_URL="https://${TLS_DOMAIN}"
 elif [[ "$INGRESS_MODE" == "3" ]]; then
   echo "Installing cloudflared for Cloudflare Tunnel..."
-  pct exec "$CTID" -- bash -c "
+  CF_TMP="$(mktemp)"
+  printf '%s' "$CF_TUNNEL_TOKEN" > "$CF_TMP"
+  pct push "$CTID" "$CF_TMP" /tmp/dd-cf-token --perms 0600
+  pct exec "$CTID" -- bash -c '
     set -e
-    curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb -o /tmp/cloudflared.deb
+    ARCH="$(dpkg --print-architecture)"
+    curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${ARCH}.deb" -o /tmp/cloudflared.deb
     dpkg -i /tmp/cloudflared.deb
     rm -f /tmp/cloudflared.deb
-    cloudflared service install '${CF_TUNNEL_TOKEN}'
-  "
+    TOKEN="$(cat /tmp/dd-cf-token)"
+    rm -f /tmp/dd-cf-token
+    cloudflared service install "$TOKEN"
+  '
   RELAY_URL="https://${CF_PUBLIC_HOST:-<your-tunnel-domain>}"
 else
   echo "Enabling /dev/net/tun and installing Tailscale inside LXC ${CTID}..."
@@ -402,17 +436,12 @@ TUNEOF
   fi
 fi
 
-[[ -n "${DOWNLOADED_TMP:-}" ]] && rm -f "$DOWNLOADED_TMP"
-
 echo ""
 echo "=== DeltaDrop Relay Deployed! ==="
 echo "LXC Console login: root / ${LXC_PASSWORD}"
-echo "Update later from inside LXC: deltadrop-update"
+echo "Auto-update: enabled on every service restart (or run 'deltadrop-update' manually)"
 echo "Service status: pct exec $CTID -- systemctl status deltadrop-relay --no-pager"
 echo ""
 echo "Sign in on DeltaDrop Client with:"
 echo "  Relay Address : ${RELAY_URL}"
 echo "  Username      : ${ADMIN_USER} (or ${ADMIN_USER}@${RELAY_URL#https://})"
-if [[ -n "$RELAY_NETWORK_SECRET" ]]; then
-  echo "  Network Gate  : ${RELAY_NETWORK_SECRET} (X-DeltaDrop-Gate)"
-fi

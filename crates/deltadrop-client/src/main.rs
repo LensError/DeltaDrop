@@ -96,7 +96,7 @@ fn main() -> anyhow::Result<()> {
 
     if cli.inspect {
         let focus_flag = Arc::new(AtomicBool::new(false));
-        let handle = spawn_sync_engine(cfg.clone(), config_path);
+        let handle = spawn_sync_engine(cfg.clone(), config_path, true);
         let mut ui_state = ui::UiState::from_config(&cfg, false, focus_flag);
         let opts = InspectOptions {
             width: 1000,
@@ -136,14 +136,14 @@ fn main() -> anyhow::Result<()> {
     };
 
     if cli.headless {
-        let _handle = spawn_sync_engine(cfg, config_path);
+        let _handle = spawn_sync_engine(cfg, config_path, cli.restarted);
         loop {
             std::thread::sleep(Duration::from_secs(60));
         }
     }
 
     let focus_flag = Arc::new(AtomicBool::new(false));
-    let sync_handle = spawn_sync_engine(cfg.clone(), config_path);
+    let sync_handle = spawn_sync_engine(cfg.clone(), config_path, cli.restarted);
     let mut waker_attached = false;
     let mut ui_state = ui::UiState::from_config(&cfg, cli.minimized, focus_flag.clone());
     let win_cfg = WindowConfig::new("DeltaDrop")

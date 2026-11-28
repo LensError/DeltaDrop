@@ -12,11 +12,17 @@ pub fn now_ms() -> i64 {
         .as_millis() as i64
 }
 
-pub fn gc_expired_user_chunks(db: &Mutex<Connection>, chunks_dir: &Path, ttl_secs: u64) -> usize {
+pub fn gc_expired_user_chunks(
+    db: &Mutex<Connection>,
+    chunk_gc_lock: &Mutex<()>,
+    chunks_dir: &Path,
+    ttl_secs: u64,
+) -> usize {
     if ttl_secs == 0 {
         return 0;
     }
-    let cutoff = now_ms().saturating_sub((ttl_secs as i64) * 1000);
+    let _gc_guard = chunk_gc_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let cutoff = now_ms().saturating_sub((ttl_secs as i64).saturating_mul(1000));
     let expired: Vec<(String, String)> = {
         let Ok(conn) = db.lock() else {
             return 0;
@@ -55,10 +61,16 @@ pub fn gc_expired_user_chunks(db: &Mutex<Connection>, chunks_dir: &Path, ttl_sec
     count
 }
 
-pub fn evict_lru_user_chunks(db: &Mutex<Connection>, chunks_dir: &Path, max_bytes: u64) -> usize {
+pub fn evict_lru_user_chunks(
+    db: &Mutex<Connection>,
+    chunk_gc_lock: &Mutex<()>,
+    chunks_dir: &Path,
+    max_bytes: u64,
+) -> usize {
     if max_bytes == 0 {
         return 0;
     }
+    let _gc_guard = chunk_gc_lock.lock().unwrap_or_else(|e| e.into_inner());
     let to_evict: Vec<(String, String)> = {
         let Ok(conn) = db.lock() else {
             return 0;

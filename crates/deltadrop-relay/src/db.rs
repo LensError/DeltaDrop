@@ -8,6 +8,7 @@ pub fn init_db(db_path: &Path) -> anyhow::Result<Connection> {
         "
         PRAGMA journal_mode = WAL;
         PRAGMA synchronous = NORMAL;
+        PRAGMA busy_timeout = 5000;
         CREATE TABLE IF NOT EXISTS users (
             id TEXT PRIMARY KEY,
             username TEXT UNIQUE NOT NULL,
@@ -74,18 +75,29 @@ pub fn user_chunks_usage(conn: &Connection) -> rusqlite::Result<(u64, u64)> {
     Ok((count as u64, bytes as u64))
 }
 
-pub fn purge_user_db_rows(conn: &Connection, user_id: &str) -> rusqlite::Result<()> {
-    conn.execute("DELETE FROM sessions WHERE user_id = ?1", params![user_id])?;
-    conn.execute("DELETE FROM devices WHERE user_id = ?1", params![user_id])?;
-    conn.execute("DELETE FROM shares WHERE user_id = ?1", params![user_id])?;
-    conn.execute(
+pub fn user_chunks_usage_for_user(conn: &Connection, user_id: &str) -> rusqlite::Result<(u64, u64)> {
+    let (count, bytes): (i64, i64) = conn.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM user_chunks WHERE user_id = ?1",
+        params![user_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok((count as u64, bytes as u64))
+}
+
+pub fn purge_user_db_rows(conn: &mut Connection, user_id: &str) -> rusqlite::Result<usize> {
+    let tx = conn.transaction()?;
+    tx.execute("DELETE FROM sessions WHERE user_id = ?1", params![user_id])?;
+    tx.execute("DELETE FROM devices WHERE user_id = ?1", params![user_id])?;
+    tx.execute("DELETE FROM shares WHERE user_id = ?1", params![user_id])?;
+    tx.execute(
         "DELETE FROM user_chunks WHERE user_id = ?1",
         params![user_id],
     )?;
-    conn.execute(
+    tx.execute(
         "DELETE FROM reseed_requests WHERE user_id = ?1",
         params![user_id],
     )?;
-    conn.execute("DELETE FROM users WHERE id = ?1", params![user_id])?;
-    Ok(())
+    let deleted = tx.execute("DELETE FROM users WHERE id = ?1", params![user_id])?;
+    tx.commit()?;
+    Ok(deleted)
 }

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use deltadrop_common::format_bytes;
 use lumenic::{App, UiContext};
 
-use crate::config::{is_dangerous_root_path, validate_share_path, LocalShareBinding};
+use crate::config::{validate_share_path, LocalShareBinding};
 use crate::ignore_rules::{
     preset_is_enabled, toggle_preset_patterns, IgnoreFilter, IGNORE_PRESETS,
 };
@@ -26,20 +26,25 @@ pub fn render_folders_view(
     // Inline Assign Remote Share Confirmation Panel
     if let Some(mut modal) = state.assign_modal.take() {
         let mut keep_open = true;
-        let target_path = PathBuf::from(modal.target_path.text().trim());
-        let existing_bindings: Vec<LocalShareBinding> = snap
-            .shares
-            .iter()
-            .map(|s| LocalShareBinding {
-                share_id: s.share_id.clone(),
-                name: s.name.clone(),
-                local_path: s.local_path.clone(),
-                ignore_patterns: s.ignore_patterns.clone(),
-                paused: s.paused,
-            })
-            .collect();
-        let path_validation =
-            validate_share_path(&target_path, &existing_bindings, Some(&modal.share_id));
+        let current_path_str = modal.target_path.text().trim().to_string();
+        if current_path_str != modal.cached_path {
+            modal.cached_path = current_path_str.clone();
+            let target_path = PathBuf::from(&current_path_str);
+            let existing_bindings: Vec<LocalShareBinding> = snap
+                .shares
+                .iter()
+                .map(|s| LocalShareBinding {
+                    share_id: s.share_id.clone(),
+                    name: s.name.clone(),
+                    local_path: s.local_path.clone(),
+                    ignore_patterns: s.ignore_patterns.clone(),
+                    paused: s.paused,
+                })
+                .collect();
+            modal.cached_validation =
+                validate_share_path(&target_path, &existing_bindings, Some(&modal.share_id));
+        }
+        let target_path = PathBuf::from(&current_path_str);
 
         ui.col(|ui| {
             ui.row(|ui| {
@@ -101,7 +106,7 @@ pub fn render_folders_view(
             .gap(8.0)
             .align_center();
 
-            match &path_validation {
+            match &modal.cached_validation {
                 Ok(()) => {
                     ui.txt(&format!("Will sync into: {}", target_path.display()))
                         .sz(12.0)
@@ -113,7 +118,7 @@ pub fn render_folders_view(
             }
 
             ui.row(|ui| {
-                let can_start = path_validation.is_ok() && !is_dangerous_root_path(&target_path);
+                let can_start = modal.cached_validation.is_ok();
                 let btn = ui
                     .btn("Start Sync")
                     .sz(12.5)
@@ -246,7 +251,8 @@ pub fn render_folders_view(
             .fg(p.bg)
             .clicked()
         {
-            state.add_folder_picker = Some(app.pick_folder("Select a local project folder to sync"));
+            state.add_folder_picker =
+                Some(app.pick_folder("Select a local project folder to sync"));
         }
     })
     .w_frac(1.0)
@@ -279,40 +285,28 @@ pub fn render_folders_view(
             };
 
             ui.col(|ui| {
+                // Row 1: Title + status on left, primary actions on right
                 ui.row(|ui| {
-                    ui.col(|ui| {
-                        ui.row(|ui| {
-                            ui.txt(&share.name).sz(13.5).bold().fg(p.text);
-                            ui.txt(&format!("v{}", share.version))
-                                .sz(11.0)
-                                .fg(p.muted)
-                                .bg(p.bg)
-                                .px(6.0)
-                                .py(2.0)
-                                .r(3.0);
-                            ui.txt(&share.status_detail).sz(11.5).fg(status_color);
-                        })
-                        .gap(8.0)
-                        .align_center();
-
-                        ui.txt(&format!(
-                            "{}  -  {} files ({})  -  {}",
-                            share.local_path.display(),
-                            share.file_count,
-                            format_bytes(share.total_bytes),
-                            share.last_sync_label
-                        ))
-                        .sz(11.5)
-                        .fg(p.muted);
+                    ui.row(|ui| {
+                        ui.txt(&share.name).sz(13.5).bold().fg(p.text);
+                        ui.txt(&format!("v{}", share.version))
+                            .sz(11.0)
+                            .fg(p.muted)
+                            .bg(p.bg)
+                            .px(6.0)
+                            .py(2.0)
+                            .r(3.0);
+                        ui.txt(&share.status_detail).sz(11.5).fg(status_color);
                     })
-                    .gap(3.0);
+                    .gap(8.0)
+                    .align_center();
 
                     ui.row(|ui| {
                         if ui
                             .btn("Sync Now")
                             .sz(11.5)
                             .px(10.0)
-                            .py(5.0)
+                            .py(4.0)
                             .bg(p.surface_alt)
                             .bd(1.0, p.ok_green)
                             .fg(p.ok_green)
@@ -321,10 +315,22 @@ pub fn render_folders_view(
                             sync.send(SyncCommand::SyncNow(Some(share.share_id.clone())));
                         }
                         if ui
+                            .btn("Open")
+                            .sz(11.5)
+                            .px(9.0)
+                            .py(4.0)
+                            .bg(p.surface_alt)
+                            .bd(1.0, p.border)
+                            .fg(p.text)
+                            .clicked()
+                        {
+                            open_folder_in_os(&share.local_path);
+                        }
+                        if ui
                             .btn("Ignore Rules")
                             .sz(11.5)
                             .px(9.0)
-                            .py(5.0)
+                            .py(4.0)
                             .bg(p.surface_alt)
                             .bd(1.0, p.border)
                             .fg(p.text)
@@ -344,23 +350,32 @@ pub fn render_folders_view(
                                 ));
                             }
                         }
-                        if ui
-                            .btn("Open")
-                            .sz(11.5)
-                            .px(8.0)
-                            .py(5.0)
-                            .bg(p.surface_alt)
-                            .bd(1.0, p.border)
-                            .fg(p.text)
-                            .clicked()
-                        {
-                            open_folder_in_os(&share.local_path);
-                        }
+                    })
+                    .gap(6.0)
+                    .align_center();
+                })
+                .w_frac(1.0)
+                .justify_between()
+                .align_center();
+
+                // Row 2: Path + metadata on left, secondary/destructive actions on right
+                ui.row(|ui| {
+                    ui.txt(&format!(
+                        "{}  -  {} files ({})  -  {}",
+                        share.local_path.display(),
+                        share.file_count,
+                        format_bytes(share.total_bytes),
+                        share.last_sync_label
+                    ))
+                    .sz(11.5)
+                    .fg(p.muted);
+
+                    ui.row(|ui| {
                         if ui
                             .btn(if share.paused { "Resume" } else { "Pause" })
-                            .sz(11.5)
+                            .sz(11.0)
                             .px(8.0)
-                            .py(5.0)
+                            .py(3.0)
                             .bg(p.surface_alt)
                             .bd(1.0, p.border)
                             .fg(p.muted)
@@ -369,15 +384,16 @@ pub fn render_folders_view(
                             sync.send(SyncCommand::ToggleSharePause(share.share_id.clone()));
                         }
                         if ui
-                            .btn("Unlink")
-                            .sz(11.5)
+                            .btn("Unlink Local")
+                            .sz(11.0)
                             .px(8.0)
-                            .py(5.0)
+                            .py(3.0)
                             .bg(p.surface_alt)
                             .bd(1.0, p.border)
                             .fg(p.muted)
                             .clicked()
                         {
+                            state.confirm_delete_share = None;
                             sync.send(SyncCommand::UnlinkLocalShare(share.share_id.clone()));
                         }
 
@@ -385,10 +401,10 @@ pub fn render_folders_view(
                             == Some(share.share_id.as_str());
                         if confirming {
                             if ui
-                                .btn("Confirm Delete")
-                                .sz(11.5)
+                                .btn("Confirm Delete All")
+                                .sz(11.0)
                                 .px(9.0)
-                                .py(5.0)
+                                .py(3.0)
                                 .bg(p.err_red)
                                 .fg(p.text)
                                 .clicked()
@@ -396,11 +412,23 @@ pub fn render_folders_view(
                                 state.confirm_delete_share = None;
                                 sync.send(SyncCommand::DeleteRemoteShare(share.share_id.clone()));
                             }
+                            if ui
+                                .btn("Cancel")
+                                .sz(11.0)
+                                .px(8.0)
+                                .py(3.0)
+                                .bg(p.surface_alt)
+                                .bd(1.0, p.border)
+                                .fg(p.muted)
+                                .clicked()
+                            {
+                                state.confirm_delete_share = None;
+                            }
                         } else if ui
-                            .btn("Delete")
-                            .sz(11.5)
+                            .btn("Delete Remote")
+                            .sz(11.0)
                             .px(8.0)
-                            .py(5.0)
+                            .py(3.0)
                             .bg(p.surface_alt)
                             .bd(1.0, p.err_red)
                             .fg(p.err_red)
@@ -414,20 +442,27 @@ pub fn render_folders_view(
                 })
                 .w_frac(1.0)
                 .justify_between()
-                .align_center();
+                .align_center()
+                .gap(8.0)
+                .wrap();
 
                 if share.transfer_total_bytes > 0 {
                     let frac = (share.transferred_bytes as f32
                         / share.transfer_total_bytes as f32)
                         .clamp(0.0, 1.0);
-                    ui.txt(&format!(
-                        "{} / {} ({:.0}%)",
-                        format_bytes(share.transferred_bytes),
-                        format_bytes(share.transfer_total_bytes),
-                        frac * 100.0
-                    ))
-                    .sz(11.0)
-                    .fg(p.accent);
+                    ui.col(|ui| {
+                        ui.progress_bar(frac).w_frac(1.0).h(6.0);
+                        ui.txt(&format!(
+                            "{} / {} ({:.0}%)",
+                            format_bytes(share.transferred_bytes),
+                            format_bytes(share.transfer_total_bytes),
+                            frac * 100.0
+                        ))
+                        .sz(11.0)
+                        .fg(p.accent);
+                    })
+                    .w_frac(1.0)
+                    .gap(4.0);
                 }
 
                 // Inline Ignore Rules Editor
@@ -581,13 +616,17 @@ fn render_ignore_editor(
         .wrap();
 
         ui.row(|ui| {
-            ui.input("ignore_new_pat", &mut editor.new_pattern)
+            let pat_submitted = ui
+                .input("ignore_new_pat", &mut editor.new_pattern)
+                .placeholder("e.g. *.tmp or build/")
+                .submit_on_enter()
                 .w_frac(1.0)
                 .bg(p.bg)
                 .bd(1.0, p.border)
                 .px(8.0)
-                .py(5.0);
-            if ui
+                .py(5.0)
+                .submitted();
+            let add_clicked = ui
                 .btn("Add Pattern")
                 .sz(11.5)
                 .px(10.0)
@@ -595,8 +634,8 @@ fn render_ignore_editor(
                 .bg(p.surface_alt)
                 .bd(1.0, p.border)
                 .fg(p.text)
-                .clicked()
-            {
+                .clicked();
+            if pat_submitted || add_clicked {
                 let pat = editor.new_pattern.text().trim().to_string();
                 if !pat.is_empty() && !editor.patterns.iter().any(|x| x == &pat) {
                     editor.patterns.push(pat);
@@ -639,6 +678,7 @@ fn render_ignore_editor(
         ui.row(|ui| {
             ui.txt("Test path:").sz(11.5).fg(p.muted);
             ui.input("ignore_test_path", &mut editor.test_path)
+                .placeholder("Library/Cache/data.bin")
                 .w(240.0)
                 .bg(p.bg)
                 .bd(1.0, p.border)

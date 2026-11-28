@@ -1,16 +1,16 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use deltadrop_common::{
     encode_hex, AdminUserInfo, AuthParamsResponse, CreateUserRequest, DeviceInfo, HasChunksRequest,
     HasChunksResponse, LoginRequest, LoginResponse, PendingReseed, PutShareRequest,
     PutShareResponse, RelayCacheStatus, ReplaceDeviceRequest, ReseedRequest, ShareRecord,
-    UpdateUserRequest, UserRole, GATE_HEADER, MAX_CHUNK_HTTP_BYTES, PROTOCOL_HEADER,
-    PROTOCOL_VERSION,
+    UpdateDeviceRequest, UpdateUserRequest, UserRole, MAX_CHUNK_HTTP_BYTES, PROTOCOL_HEADER,
+    PROTOCOL_VERSION, SERVER_VERSION_HEADER,
 };
 use lumenic::{HttpClient, HttpLimits, HttpRequest, HttpResponse};
 use rand::RngCore;
 
-use crate::crypto::{derive_keys_from_password, encrypt_vault_b64};
+use crate::crypto::{derive_keys_from_password, encrypt_device_name};
 
 #[derive(Debug, Clone)]
 pub struct AuthSession {
@@ -25,12 +25,16 @@ pub struct AuthSession {
 pub struct RelayClient {
     pub base_url: String,
     pub token: String,
-    pub network_secret: Option<String>,
 }
 
 pub enum PutShareResult {
     Ok(PutShareResponse),
     Conflict,
+}
+
+pub fn is_unauthorized_error(err: &anyhow::Error) -> bool {
+    let s = err.to_string();
+    s.contains("HTTP 401")
 }
 
 pub fn normalize_relay_url(raw: &str) -> String {
@@ -77,14 +81,10 @@ pub fn normalize_relay_url(raw: &str) -> String {
 }
 
 impl RelayClient {
-    pub fn new(base_url: &str, token: &str, network_secret: Option<&str>) -> Self {
+    pub fn new(base_url: &str, token: &str) -> Self {
         Self {
             base_url: normalize_relay_url(base_url),
             token: token.trim().to_string(),
-            network_secret: network_secret
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
         }
     }
 
@@ -101,9 +101,6 @@ impl RelayClient {
         req = req
             .header(PROTOCOL_HEADER, PROTOCOL_VERSION)
             .limits(Self::limits(60_000));
-        if let Some(ref gate) = self.network_secret {
-            req = req.header(GATE_HEADER, gate.clone());
-        }
         if with_auth && !self.token.is_empty() {
             req = req.header("Authorization", format!("Bearer {}", self.token));
         }
@@ -131,6 +128,29 @@ impl RelayClient {
         anyhow::bail!("{context}: HTTP {} {}", resp.status, body.trim())
     }
 
+    /// Probes `/healthz` to discover the relay's software version without requiring auth.
+    pub fn fetch_server_version(&self) -> Option<String> {
+        if self.base_url.trim().is_empty() {
+            return None;
+        }
+        let req = HttpRequest::get(format!("{}/healthz", self.base_url))
+            .limits(Self::limits(8_000));
+        let resp = HttpClient::send_sync(&req).ok()?;
+        for (k, v) in &resp.headers {
+            if k.eq_ignore_ascii_case(SERVER_VERSION_HEADER) && !v.trim().is_empty() {
+                return Some(v.trim().to_string());
+            }
+        }
+        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&resp.body) {
+            if let Some(ver) = val.get("version").and_then(|v| v.as_str()) {
+                if !ver.trim().is_empty() {
+                    return Some(ver.trim().to_string());
+                }
+            }
+        }
+        None
+    }
+
     pub fn login_zero_knowledge(
         &self,
         username: &str,
@@ -147,7 +167,7 @@ impl RelayClient {
         let auth_params: AuthParamsResponse = serde_json::from_slice(&params_resp.body)?;
 
         let (auth_key, vault_key) = derive_keys_from_password(password, &auth_params.salt_hex)?;
-        let encrypted_device_name = encrypt_vault_b64(&vault_key, device_name.as_bytes())?;
+        let encrypted_device_name = encrypt_device_name(&vault_key, device_id.trim(), device_name)?;
 
         let login_req = LoginRequest {
             username: username.trim().to_string(),
@@ -237,26 +257,70 @@ impl RelayClient {
     }
 
     pub fn put_chunk(&self, chunk_id: &str, bytes: Vec<u8>) -> anyhow::Result<()> {
-        let (resp, _) = self.send(
-            HttpRequest::put(format!("{}/api/v2/chunks/{chunk_id}", self.base_url))
-                .header("Content-Type", "application/octet-stream")
-                .body(bytes),
-            true,
-        )?;
-        Self::check_ok(resp, "Chunk upload failed")?;
-        Ok(())
+        let mut last_err = None;
+        for attempt in 0..3u32 {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(250 * (1u64 << (attempt - 1))));
+            }
+            let res = self.send(
+                HttpRequest::put(format!("{}/api/v2/chunks/{chunk_id}", self.base_url))
+                    .header("Content-Type", "application/octet-stream")
+                    .body(bytes.clone()),
+                true,
+            );
+            match res {
+                Ok((resp, _)) if resp.is_success() => return Ok(()),
+                Ok((resp, _)) if resp.status >= 500 || resp.status == 408 || resp.status == 429 => {
+                    let body = String::from_utf8_lossy(&resp.body);
+                    last_err = Some(anyhow::anyhow!(
+                        "Chunk upload failed: HTTP {} {}",
+                        resp.status,
+                        body.trim()
+                    ));
+                }
+                Ok((resp, _)) => {
+                    Self::check_ok(resp, "Chunk upload failed")?;
+                    return Ok(());
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Chunk upload failed")))
     }
 
     pub fn get_chunk(&self, chunk_id: &str) -> anyhow::Result<Option<Vec<u8>>> {
-        let (resp, _) = self.send(
-            HttpRequest::get(format!("{}/api/v2/chunks/{chunk_id}", self.base_url)),
-            true,
-        )?;
-        if resp.status == 404 {
-            return Ok(None);
+        let mut last_err = None;
+        for attempt in 0..3u32 {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(250 * (1u64 << (attempt - 1))));
+            }
+            let res = self.send(
+                HttpRequest::get(format!("{}/api/v2/chunks/{chunk_id}", self.base_url)),
+                true,
+            );
+            match res {
+                Ok((resp, _)) if resp.status == 404 => return Ok(None),
+                Ok((resp, _)) if resp.is_success() => return Ok(Some(resp.body)),
+                Ok((resp, _)) if resp.status >= 500 || resp.status == 408 || resp.status == 429 => {
+                    let body = String::from_utf8_lossy(&resp.body);
+                    last_err = Some(anyhow::anyhow!(
+                        "Chunk download failed: HTTP {} {}",
+                        resp.status,
+                        body.trim()
+                    ));
+                }
+                Ok((resp, _)) => {
+                    Self::check_ok(resp, "Chunk download failed")?;
+                    return Ok(None);
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                }
+            }
         }
-        let resp = Self::check_ok(resp, "Chunk download failed")?;
-        Ok(Some(resp.body))
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Chunk download failed")))
     }
 
     pub fn request_reseed(
@@ -299,6 +363,26 @@ impl RelayClient {
         Ok(serde_json::from_slice(&resp.body)?)
     }
 
+    pub fn update_device(
+        &self,
+        device_id: &str,
+        device_name: &str,
+        vault_key: &[u8; 32],
+    ) -> anyhow::Result<()> {
+        let encrypted_name = encrypt_device_name(vault_key, device_id, device_name)?;
+        let body = UpdateDeviceRequest {
+            encrypted_name,
+            os: std::env::consts::OS.to_string(),
+        };
+        let (resp, _) = self.send(
+            HttpRequest::patch(format!("{}/api/v2/devices/{device_id}", self.base_url))
+                .json(serde_json::to_string(&body)?),
+            true,
+        )?;
+        Self::check_ok(resp, "Update device failed")?;
+        Ok(())
+    }
+
     pub fn delete_device(&self, device_id: &str) -> anyhow::Result<()> {
         let (resp, _) = self.send(
             HttpRequest::delete(format!("{}/api/v2/devices/{device_id}", self.base_url)),
@@ -315,7 +399,7 @@ impl RelayClient {
         device_name: &str,
         vault_key: &[u8; 32],
     ) -> anyhow::Result<()> {
-        let encrypted_name = encrypt_vault_b64(vault_key, device_name.as_bytes())?;
+        let encrypted_name = encrypt_device_name(vault_key, new_device_id, device_name)?;
         let body = ReplaceDeviceRequest {
             new_device_id: new_device_id.to_string(),
             encrypted_name,

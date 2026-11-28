@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL_VERSION: &str = "3";
 pub const PROTOCOL_HEADER: &str = "X-DeltaDrop-Protocol";
-pub const GATE_HEADER: &str = "X-DeltaDrop-Gate";
+pub const SERVER_VERSION_HEADER: &str = "X-DeltaDrop-Version";
 pub const MAX_CHUNK_HTTP_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_MANIFEST_HTTP_BYTES: usize = 16 * 1024 * 1024;
 
@@ -101,6 +101,12 @@ pub struct DeviceInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReplaceDeviceRequest {
     pub new_device_id: String,
+    pub encrypted_name: String,
+    pub os: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateDeviceRequest {
     pub encrypted_name: String,
     pub os: String,
 }
@@ -215,8 +221,6 @@ pub enum WsClientMsg {
     Auth {
         token: String,
         device_id: String,
-        #[serde(default)]
-        gate: Option<String>,
     },
     Ping,
 }
@@ -248,20 +252,22 @@ pub enum WsServerMsg {
 }
 
 pub fn is_valid_chunk_id(chunk_id: &str) -> bool {
-    (16..=128).contains(&chunk_id.len()) && chunk_id.bytes().all(|b| b.is_ascii_hexdigit())
+    (16..=128).contains(&chunk_id.len())
+        && chunk_id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 pub fn is_valid_share_id(share_id: &str) -> bool {
-    let trimmed = share_id.trim();
-    !trimmed.is_empty()
-        && trimmed.len() <= 96
-        && trimmed
+    !share_id.is_empty()
+        && share_id.len() <= 96
+        && share_id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 fn is_windows_reserved_name(seg: &str) -> bool {
-    let base = seg.split('.').next().unwrap_or(seg);
+    let base = seg.split('.').next().unwrap_or(seg).trim_end_matches(' ');
     matches!(
         base.to_ascii_uppercase().as_str(),
         "CON"
@@ -462,6 +468,23 @@ pub fn decode_base64url(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+const fn build_gear_table() -> [u64; 256] {
+    let mut table = [0u64; 256];
+    let mut state: u64 = 0x243F_6A88_85A3_08D3;
+    let mut i = 0;
+    while i < 256 {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        table[i] = z ^ (z >> 31);
+        i += 1;
+    }
+    table
+}
+
+const GEAR_TABLE: [u64; 256] = build_gear_table();
+
 /// Returns the next FastCDC-style content-defined chunk boundary within `buf`
 /// (bounded by `min_size`..=`max_size`, or `buf.len()` if shorter).
 pub fn next_fastcdc_boundary(buf: &[u8], min_size: usize, max_size: usize) -> usize {
@@ -471,23 +494,17 @@ pub fn next_fastcdc_boundary(buf: &[u8], min_size: usize, max_size: usize) -> us
     }
     let mask_s: u64 = (1u64 << 22) - 1;
     let mask_l: u64 = (1u64 << 20) - 1;
-    let normal_point = CHUNK_AVG_SIZE.min(limit);
+    let normal_point = CHUNK_AVG_SIZE.clamp(min_size, limit);
     let mut fp: u64 = 0;
 
     for (i, &b) in buf[min_size..normal_point].iter().enumerate() {
-        let g = (b as u64)
-            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            .rotate_left(13);
-        fp = (fp << 1).wrapping_add(g);
+        fp = (fp << 1).wrapping_add(GEAR_TABLE[b as usize]);
         if (fp & mask_s) == 0 {
             return min_size + i + 1;
         }
     }
     for (i, &b) in buf[normal_point..limit].iter().enumerate() {
-        let g = (b as u64)
-            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            .rotate_left(13);
-        fp = (fp << 1).wrapping_add(g);
+        fp = (fp << 1).wrapping_add(GEAR_TABLE[b as usize]);
         if (fp & mask_l) == 0 {
             return normal_point + i + 1;
         }

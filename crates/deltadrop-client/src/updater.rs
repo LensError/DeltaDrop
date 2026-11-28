@@ -56,16 +56,42 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
     }
 }
 
+pub fn is_trusted_github_url(url: &str) -> bool {
+    url.starts_with("https://github.com/")
+        || url.starts_with("https://objects.githubusercontent.com/")
+        || url.starts_with("https://release-assets.githubusercontent.com/")
+}
+
 pub fn expected_platform_asset_name() -> &'static str {
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     {
         "deltadrop-client-windows-x86_64.zip"
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+    {
+        "deltadrop-client-windows-arm64.zip"
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
         "deltadrop-client-macos-arm64.tar.gz"
     }
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        "deltadrop-client-macos-x86_64.tar.gz"
+    }
+    #[cfg(all(
+        not(target_os = "windows"),
+        not(target_os = "macos"),
+        target_arch = "aarch64"
+    ))]
+    {
+        "deltadrop-client-linux-aarch64.tar.gz"
+    }
+    #[cfg(all(
+        not(target_os = "windows"),
+        not(target_os = "macos"),
+        not(target_arch = "aarch64")
+    ))]
     {
         "deltadrop-client-linux-x86_64.tar.gz"
     }
@@ -152,6 +178,12 @@ pub fn check_for_updates() -> Result<UpdateStatus, String> {
         .find(|a| a.name == "SHA256SUMS")
         .ok_or_else(|| format!("Release {} missing SHA256SUMS", release.tag_name))?;
 
+    if !is_trusted_github_url(&asset.browser_download_url)
+        || !is_trusted_github_url(&sums.browser_download_url)
+    {
+        return Err("Refusing untrusted update download URL".to_string());
+    }
+
     Ok(UpdateStatus::Available {
         version: release.tag_name,
         asset_url: asset.browser_download_url.clone(),
@@ -166,6 +198,10 @@ pub fn download_and_stage_update(
     asset_name: &str,
     sums_url: &str,
 ) -> Result<UpdateStatus, String> {
+    if !is_trusted_github_url(asset_url) || !is_trusted_github_url(sums_url) {
+        return Err("Refusing untrusted update download URL".to_string());
+    }
+
     let ua = format!("deltadrop-client/{}", current_version());
     let sums_resp = HttpClient::send_sync(
         &HttpRequest::get(sums_url)
@@ -213,10 +249,14 @@ pub fn download_and_stage_update(
     std::fs::write(&stage_archive, &asset_resp.body)
         .map_err(|e| format!("Failed to write staged archive: {e}"))?;
 
-    let new_bin = extract_binary_from_archive(&stage_archive, parent)?;
+    let extract_res = extract_binary_from_archive(&stage_archive, parent);
     let _ = std::fs::remove_file(&stage_archive);
+    let new_bin = extract_res?;
 
-    atomic_replace_exe(&current_exe, &new_bin)?;
+    if let Err(e) = atomic_replace_exe(&current_exe, &new_bin) {
+        let _ = std::fs::remove_file(&new_bin);
+        return Err(e);
+    }
     Ok(UpdateStatus::ReadyToRestart(version.to_string()))
 }
 
@@ -226,36 +266,40 @@ fn extract_binary_from_archive(archive_path: &Path, work_dir: &Path) -> Result<P
     } else {
         ".deltadrop-client.new"
     });
+    let unpack = work_dir.join(".deltadrop-unpack");
     let _ = std::fs::remove_file(&new_bin);
+    let _ = std::fs::remove_dir_all(&unpack);
 
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let status = std::process::Command::new("powershell")
+            .creation_flags(CREATE_NO_WINDOW)
+            .env("DD_UPDATE_SRC", archive_path)
+            .env("DD_UPDATE_DST", &unpack)
             .args([
                 "-NoProfile",
                 "-Command",
-                &format!(
-                    "Expand-Archive -Path '{}' -DestinationPath '{}' -Force",
-                    archive_path.display(),
-                    work_dir.join(".deltadrop-unpack").display()
-                ),
+                "Expand-Archive -LiteralPath $env:DD_UPDATE_SRC -DestinationPath $env:DD_UPDATE_DST -Force",
             ])
             .status()
-            .map_err(|e| format!("Failed to extract zip: {e}"))?;
+            .map_err(|e| {
+                let _ = std::fs::remove_dir_all(&unpack);
+                format!("Failed to extract zip: {e}")
+            })?;
         if !status.success() {
+            let _ = std::fs::remove_dir_all(&unpack);
             return Err("Archive extraction failed".to_string());
         }
-        let extracted = work_dir
-            .join(".deltadrop-unpack")
-            .join("deltadrop-client.exe");
-        std::fs::rename(&extracted, &new_bin)
-            .map_err(|e| format!("Failed to stage extracted exe: {e}"))?;
-        let _ = std::fs::remove_dir_all(work_dir.join(".deltadrop-unpack"));
+        let extracted = unpack.join("deltadrop-client.exe");
+        let rename_res = std::fs::rename(&extracted, &new_bin);
+        let _ = std::fs::remove_dir_all(&unpack);
+        rename_res.map_err(|e| format!("Failed to stage extracted exe: {e}"))?;
     }
 
     #[cfg(not(target_os = "windows"))]
     {
-        let unpack = work_dir.join(".deltadrop-unpack");
         let _ = std::fs::create_dir_all(&unpack);
         let status = std::process::Command::new("tar")
             .args([
@@ -265,14 +309,18 @@ fn extract_binary_from_archive(archive_path: &Path, work_dir: &Path) -> Result<P
                 &unpack.display().to_string(),
             ])
             .status()
-            .map_err(|e| format!("Failed to run tar: {e}"))?;
+            .map_err(|e| {
+                let _ = std::fs::remove_dir_all(&unpack);
+                format!("Failed to run tar: {e}")
+            })?;
         if !status.success() {
+            let _ = std::fs::remove_dir_all(&unpack);
             return Err("tar extraction failed".to_string());
         }
         let extracted = unpack.join("deltadrop-client");
-        std::fs::rename(&extracted, &new_bin)
-            .map_err(|e| format!("Failed to stage extracted binary: {e}"))?;
+        let rename_res = std::fs::rename(&extracted, &new_bin);
         let _ = std::fs::remove_dir_all(&unpack);
+        rename_res.map_err(|e| format!("Failed to stage extracted binary: {e}"))?;
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&new_bin, std::fs::Permissions::from_mode(0o755))
             .map_err(|e| format!("chmod failed: {e}"))?;

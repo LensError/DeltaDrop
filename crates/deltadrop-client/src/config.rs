@@ -35,8 +35,6 @@ pub struct ClientConfig {
     pub vault_key_hex: Option<String>,
     #[serde(default = "default_true")]
     pub keep_unlocked: bool,
-    #[serde(default)]
-    pub network_secret: Option<String>,
     #[serde(default = "default_sync_root")]
     pub default_sync_root: PathBuf,
     #[serde(default = "default_true")]
@@ -124,13 +122,60 @@ impl Default for ClientConfig {
             session_token: String::new(),
             vault_key_hex: None,
             keep_unlocked: true,
-            network_secret: None,
             default_sync_root: default_sync_root(),
             auto_check_updates: true,
             manifest_db_path: None,
             ignored_share_ids: Vec::new(),
             shares: Vec::new(),
         }
+    }
+}
+
+fn normalize_for_compare(path: &Path) -> PathBuf {
+    let p = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(target_os = "windows")]
+    {
+        let s = p.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    p
+}
+
+fn paths_equal(a: &Path, b: &Path) -> bool {
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        a == b
+    }
+}
+
+fn path_starts_with(child: &Path, parent: &Path) -> bool {
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        let mut c_it = child.components();
+        for p_comp in parent.components() {
+            let Some(c_comp) = c_it.next() else {
+                return false;
+            };
+            if !c_comp
+                .as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&p_comp.as_os_str().to_string_lossy())
+            {
+                return false;
+            }
+        }
+        true
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        child.starts_with(parent)
     }
 }
 
@@ -141,12 +186,12 @@ pub fn is_dangerous_root_path(path: &Path) -> bool {
     if path.parent().is_none() {
         return true;
     }
-    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let canon = normalize_for_compare(path);
     if canon.parent().is_none() {
         return true;
     }
     let home = user_home_dir();
-    let home_canon = std::fs::canonicalize(&home).unwrap_or_else(|_| home.clone());
+    let home_canon = normalize_for_compare(&home);
     if paths_equal(&canon, &home_canon) {
         return true;
     }
@@ -161,24 +206,12 @@ pub fn is_dangerous_root_path(path: &Path) -> bool {
     ];
     for name in protected {
         let candidate = home.join(name);
-        let cand_canon = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+        let cand_canon = normalize_for_compare(&candidate);
         if paths_equal(&canon, &cand_canon) {
             return true;
         }
     }
     false
-}
-
-fn paths_equal(a: &Path, b: &Path) -> bool {
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
-    {
-        a.to_string_lossy()
-            .eq_ignore_ascii_case(&b.to_string_lossy())
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        a == b
-    }
 }
 
 fn folder_name_matches(a: &str, b: &str) -> bool {
@@ -222,14 +255,13 @@ pub fn validate_share_path(
                 .to_string(),
         );
     }
-    let canon = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+    let canon = normalize_for_compare(target);
     for s in existing {
         if ignore_share_id == Some(s.share_id.as_str()) {
             continue;
         }
-        let ex_canon =
-            std::fs::canonicalize(&s.local_path).unwrap_or_else(|_| s.local_path.clone());
-        if canon.starts_with(&ex_canon) || ex_canon.starts_with(&canon) {
+        let ex_canon = normalize_for_compare(&s.local_path);
+        if path_starts_with(&canon, &ex_canon) || path_starts_with(&ex_canon, &canon) {
             return Err(format!(
                 "Path overlaps with existing synced folder '{}'",
                 s.name
@@ -250,7 +282,6 @@ pub fn load_or_create_config(path: &Path) -> anyhow::Result<ClientConfig> {
     let mut cfg: ClientConfig = match serde_json::from_str(trimmed) {
         Ok(c) => c,
         Err(_) => {
-            // Migrate or reset incompatible legacy config safely while keeping a backup.
             let backup = path.with_extension("json.v1-backup");
             let _ = std::fs::copy(path, backup);
             let fresh = ClientConfig::default();
@@ -288,7 +319,6 @@ pub fn save_config_atomic(path: &Path, cfg: &ClientConfig) -> anyhow::Result<()>
         .and_then(|n| n.to_str())
         .unwrap_or("deltadrop-config.json");
 
-    // Strip secrets on disk when keep_unlocked is disabled.
     let mut to_write = cfg.clone();
     if !to_write.keep_unlocked {
         to_write.session_token.clear();

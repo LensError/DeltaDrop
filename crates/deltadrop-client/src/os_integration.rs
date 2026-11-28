@@ -3,8 +3,12 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use lumenic::Waker;
+
+const FOCUS_REQ: &[u8] = b"DELTADROP_FOCUS\n";
+const FOCUS_ACK: &[u8] = b"DELTADROP_OK\n";
 
 pub struct SingleInstanceGuard {
     listener: TcpListener,
@@ -13,7 +17,7 @@ pub struct SingleInstanceGuard {
 
 impl SingleInstanceGuard {
     /// Acquires a single-instance lock in `lock_dir`.
-    /// Returns `None` if another instance is already running (after signaling it to focus).
+    /// Returns `None` if another DeltaDrop instance is already running (after signaling it to focus).
     pub fn acquire(lock_dir: &Path) -> Option<Self> {
         let _ = std::fs::create_dir_all(lock_dir);
         let port_file = lock_dir.join("deltadrop.instance");
@@ -21,10 +25,18 @@ impl SingleInstanceGuard {
             if let Ok(port) = raw.trim().parse::<u16>() {
                 if let Ok(mut stream) = TcpStream::connect_timeout(
                     &([127, 0, 0, 1], port).into(),
-                    std::time::Duration::from_millis(250),
+                    Duration::from_millis(250),
                 ) {
-                    let _ = stream.write_all(b"FOCUS\n");
-                    return None;
+                    let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+                    if stream.write_all(FOCUS_REQ).is_ok() {
+                        let mut ack = [0u8; 32];
+                        if let Ok(n) = stream.read(&mut ack) {
+                            if &ack[..n] == FOCUS_ACK {
+                                return None;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -41,9 +53,12 @@ impl SingleInstanceGuard {
         std::thread::spawn(move || {
             for stream in self.listener.incoming().flatten() {
                 let mut s = stream;
-                let mut buf = [0u8; 16];
+                let _ = s.set_read_timeout(Some(Duration::from_millis(300)));
+                let _ = s.set_write_timeout(Some(Duration::from_millis(300)));
+                let mut buf = [0u8; 32];
                 if let Ok(n) = s.read(&mut buf) {
-                    if &buf[..n] == b"FOCUS\n" {
+                    if &buf[..n] == FOCUS_REQ {
+                        let _ = s.write_all(FOCUS_ACK);
                         focus_flag.store(true, Ordering::SeqCst);
                         waker.wake();
                     }
@@ -54,10 +69,19 @@ impl SingleInstanceGuard {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn win_cmd(prog: &str) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = std::process::Command::new(prog);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
 pub fn is_autostart_enabled() -> bool {
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("reg")
+        win_cmd("reg")
             .args([
                 "query",
                 r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
@@ -78,6 +102,22 @@ pub fn is_autostart_enabled() -> bool {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn escape_xml(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn escape_desktop_exec(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('%', "%%")
+}
+
 pub fn set_autostart(enabled: bool) -> anyhow::Result<()> {
     let exe = std::env::current_exe()?;
     let exe_str = exe.to_string_lossy();
@@ -86,7 +126,7 @@ pub fn set_autostart(enabled: bool) -> anyhow::Result<()> {
     {
         if enabled {
             let val = format!("\"{exe_str}\" --minimized");
-            let status = std::process::Command::new("reg")
+            let status = win_cmd("reg")
                 .args([
                     "add",
                     r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
@@ -103,7 +143,7 @@ pub fn set_autostart(enabled: bool) -> anyhow::Result<()> {
                 anyhow::bail!("Failed to register startup entry");
             }
         } else {
-            let _ = std::process::Command::new("reg")
+            let _ = win_cmd("reg")
                 .args([
                     "delete",
                     r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
@@ -123,8 +163,9 @@ pub fn set_autostart(enabled: bool) -> anyhow::Result<()> {
             if let Some(p) = path.parent() {
                 std::fs::create_dir_all(p)?;
             }
+            let escaped = escape_desktop_exec(&exe_str);
             let desktop = format!(
-                "[Desktop Entry]\nType=Application\nName=DeltaDrop\nExec=\"{exe_str}\" --minimized\nX-GNOME-Autostart-enabled=true\n"
+                "[Desktop Entry]\nType=Application\nName=DeltaDrop\nExec=\"{escaped}\" --minimized\nX-GNOME-Autostart-enabled=true\n"
             );
             std::fs::write(&path, desktop)?;
         } else if path.exists() {
@@ -140,8 +181,9 @@ pub fn set_autostart(enabled: bool) -> anyhow::Result<()> {
             if let Some(p) = path.parent() {
                 std::fs::create_dir_all(p)?;
             }
+            let escaped = escape_xml(&exe_str);
             let plist = format!(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key><string>com.deltadrop.client</string>\n  <key>ProgramArguments</key><array><string>{exe_str}</string><string>--minimized</string></array>\n  <key>RunAtLoad</key><true/>\n</dict>\n</plist>\n"
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key><string>com.deltadrop.client</string>\n  <key>ProgramArguments</key><array><string>{escaped}</string><string>--minimized</string></array>\n  <key>RunAtLoad</key><true/>\n</dict>\n</plist>\n"
             );
             std::fs::write(&path, plist)?;
         } else if path.exists() {
@@ -181,12 +223,14 @@ mod tests {
     #[test]
     fn single_instance_guard_blocks_second_instance() {
         let dir = tempfile::tempdir().unwrap();
-        let g1 = SingleInstanceGuard::acquire(dir.path());
-        assert!(g1.is_some(), "first instance must acquire lock");
+        let g1 = SingleInstanceGuard::acquire(dir.path()).expect("first instance must acquire");
+        let flag = Arc::new(AtomicBool::new(false));
+        g1.spawn_focus_listener(Waker::default(), flag.clone());
         let g2 = SingleInstanceGuard::acquire(dir.path());
         assert!(
             g2.is_none(),
             "second instance must detect existing listener"
         );
+        assert!(flag.load(Ordering::SeqCst));
     }
 }

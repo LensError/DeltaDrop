@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use deltadrop_common::UserRole;
+use deltadrop_common::{parse_user_relay_input, UserRole};
 use lumenic::{App, UiContext};
 
 use crate::sync::{SyncCommand, SyncHandle, UiSnapshot};
@@ -29,6 +29,7 @@ pub fn render_login_screen(
 
             field_label(ui, "Relay URL", &p);
             ui.input("login_relay_url", &mut state.relay_url)
+                .placeholder("https://sync.example.com or 100.x.x.x:8787")
                 .w_frac(1.0)
                 .bg(p.bg)
                 .bd(1.0, p.border)
@@ -41,8 +42,9 @@ pub fn render_login_screen(
                     .fg(p.warn_amber);
             }
 
-            field_label(ui, "Username", &p);
+            field_label(ui, "Username (or user@relay-host)", &p);
             ui.input("login_username", &mut state.username)
+                .placeholder("admin or admin@sync.example.com")
                 .w_frac(1.0)
                 .bg(p.bg)
                 .bd(1.0, p.border)
@@ -50,20 +52,26 @@ pub fn render_login_screen(
                 .py(7.0);
 
             field_label(ui, "Password", &p);
-            ui.password_input("login_password", &mut state.password)
+            let pw_submitted = ui
+                .password_input("login_password", &mut state.password)
+                .submit_on_enter()
                 .w_frac(1.0)
                 .bg(p.bg)
                 .bd(1.0, p.border)
                 .px(10.0)
-                .py(7.0);
+                .py(7.0)
+                .submitted();
 
             field_label(ui, "This PC Name", &p);
-            ui.input("login_device_name", &mut state.device_name)
+            let dev_submitted = ui
+                .input("login_device_name", &mut state.device_name)
+                .submit_on_enter()
                 .w_frac(1.0)
                 .bg(p.bg)
                 .bd(1.0, p.border)
                 .px(10.0)
-                .py(7.0);
+                .py(7.0)
+                .submitted();
 
             ui.row(|ui| {
                 ui.checkbox("Keep signed in on this PC", &mut state.keep_unlocked);
@@ -75,22 +83,31 @@ pub fn render_login_screen(
                 ui.txt(notice).sz(12.0).fg(p.ok_green);
             }
 
-            if ui
+            let sign_in_clicked = ui
                 .btn("Sign In")
                 .w_frac(1.0)
                 .sz(13.0)
                 .py(9.0)
                 .bg(p.accent)
                 .fg(p.bg)
-                .clicked()
-            {
+                .clicked();
+
+            if sign_in_clicked || pw_submitted || dev_submitted {
+                let raw_user = state.username.text().trim().to_string();
+                let (final_user, final_url) =
+                    if let Some((u, url)) = parse_user_relay_input(&raw_user) {
+                        state.username.set_text(&u);
+                        state.relay_url.set_text(&url);
+                        (u, url)
+                    } else {
+                        (raw_user, state.relay_url.text().to_string())
+                    };
                 sync.send(SyncCommand::Login {
-                    relay_url: state.relay_url.text().to_string(),
-                    username: state.username.text().to_string(),
+                    relay_url: final_url,
+                    username: final_user,
                     password: state.password.text().to_string(),
                     device_name: state.device_name.text().to_string(),
                     keep_unlocked: state.keep_unlocked,
-                    network_secret: None,
                 });
                 state.password.set_text("");
             }
@@ -103,7 +120,7 @@ pub fn render_login_screen(
         .r(8.0);
     })
     .w_frac(1.0)
-    .h_frac(1.0)
+    .grow(1.0)
     .align_center()
     .justify_center();
 }
@@ -183,7 +200,34 @@ pub fn render_devices_view(
                             old_device_id: dev.device_id.clone(),
                         });
                     }
-                    if ui
+                    let confirming = state.confirm_delete_device.as_deref()
+                        == Some(dev.device_id.as_str());
+                    if confirming {
+                        if ui
+                            .btn("Confirm Remove")
+                            .sz(11.0)
+                            .px(9.0)
+                            .py(4.0)
+                            .bg(p.err_red)
+                            .fg(p.text)
+                            .clicked()
+                        {
+                            state.confirm_delete_device = None;
+                            sync.send(SyncCommand::DeleteDevice(dev.device_id.clone()));
+                        }
+                        if ui
+                            .btn("Cancel")
+                            .sz(11.0)
+                            .px(8.0)
+                            .py(4.0)
+                            .bg(p.surface_alt)
+                            .bd(1.0, p.border)
+                            .fg(p.muted)
+                            .clicked()
+                        {
+                            state.confirm_delete_device = None;
+                        }
+                    } else if ui
                         .btn("Remove")
                         .sz(11.0)
                         .px(9.0)
@@ -193,7 +237,7 @@ pub fn render_devices_view(
                         .fg(p.err_red)
                         .clicked()
                     {
-                        sync.send(SyncCommand::DeleteDevice(dev.device_id.clone()));
+                        state.confirm_delete_device = Some(dev.device_id.clone());
                     }
                 })
                 .gap(6.0);
@@ -304,9 +348,30 @@ pub fn render_conflicts_view(ui: &mut UiContext, snap: &UiSnapshot, sync: &SyncH
     }
 }
 
-pub fn render_activity_view(ui: &mut UiContext, snap: &UiSnapshot) {
+pub fn render_activity_view(ui: &mut UiContext, snap: &UiSnapshot, sync: &SyncHandle) {
     let p = Palette::default();
-    ui.txt("Recent Activity").sz(14.0).bold().fg(p.text);
+    ui.row(|ui| {
+        ui.txt(&format!("Recent Activity ({})", snap.activity.len()))
+            .sz(14.0)
+            .bold()
+            .fg(p.text);
+        if !snap.activity.is_empty()
+            && ui
+                .btn("Clear")
+                .sz(11.5)
+                .px(10.0)
+                .py(4.0)
+                .bg(p.surface_alt)
+                .bd(1.0, p.border)
+                .fg(p.muted)
+                .clicked()
+        {
+            sync.send(SyncCommand::ClearActivity);
+        }
+    })
+    .w_frac(1.0)
+    .justify_between()
+    .align_center();
 
     if snap.activity.is_empty() {
         ui.txt("No activity yet.").sz(12.0).fg(p.muted);
@@ -393,10 +458,10 @@ pub fn render_settings_view(
         let prev_autostart = state.start_on_login;
         ui.checkbox("Start DeltaDrop on login (minimized)", &mut state.start_on_login);
         if state.start_on_login != prev_autostart {
-            if let Err(e) = crate::os_integration::set_autostart(state.start_on_login) {
-                state.start_on_login = prev_autostart;
-                state.local_feedback = Some(format!("Autostart failed: {e}"));
-            }
+            let target = state.start_on_login;
+            std::thread::spawn(move || {
+                let _ = crate::os_integration::set_autostart(target);
+            });
         }
 
         ui.row(|ui| {
@@ -414,7 +479,6 @@ pub fn render_settings_view(
                     device_name: state.device_name.text().to_string(),
                     default_sync_root: PathBuf::from(state.default_sync_root.text().trim()),
                     keep_unlocked: state.keep_unlocked,
-                    network_secret: None,
                     auto_check_updates: state.auto_check_updates,
                 });
             }
@@ -443,10 +507,14 @@ pub fn render_settings_view(
     // App Updates Card
     ui.col(|ui| {
         ui.row(|ui| {
-            ui.txt(&format!("App Updates (v{})", updater::current_version()))
-                .sz(13.0)
-                .bold()
-                .fg(p.text);
+            let ver_label = match &snap.server_version {
+                Some(sv) => format!(
+                    "App Updates (Client v{}  |  Relay v{sv})",
+                    updater::current_version()
+                ),
+                None => format!("App Updates (Client v{})", updater::current_version()),
+            };
+            ui.txt(&ver_label).sz(13.0).bold().fg(p.text);
             if ui
                 .btn("Check Now")
                 .sz(11.5)
@@ -466,7 +534,9 @@ pub fn render_settings_view(
 
         match &snap.update_status {
             UpdateStatus::Idle => {
-                ui.txt("Ready to check for updates.").sz(12.0).fg(p.muted);
+                ui.txt("Ready to check for updates (clients auto-update on start if relay is newer).")
+                    .sz(12.0)
+                    .fg(p.muted);
             }
             UpdateStatus::Checking => {
                 ui.txt("Checking GitHub releases...").sz(12.0).fg(p.accent);
@@ -564,27 +634,32 @@ pub fn render_admin_users_view(
     // Create new user form
     ui.row(|ui| {
         ui.input("admin_new_user", &mut state.new_user_name)
+            .placeholder("Username")
             .w(180.0)
             .bg(p.bg)
             .bd(1.0, p.border)
             .px(8.0)
             .py(5.0);
-        ui.password_input("admin_new_pass", &mut state.new_user_pass)
+        let pw_sub = ui
+            .password_input("admin_new_pass", &mut state.new_user_pass)
+            .placeholder("Password (min 8 chars)")
+            .submit_on_enter()
             .w(180.0)
             .bg(p.bg)
             .bd(1.0, p.border)
             .px(8.0)
-            .py(5.0);
+            .py(5.0)
+            .submitted();
         ui.checkbox("Admin", &mut state.new_user_is_admin);
-        if ui
+        let create_clicked = ui
             .btn("Create User")
             .sz(12.0)
             .px(12.0)
             .py(5.0)
             .bg(p.ok_green)
             .fg(p.bg)
-            .clicked()
-        {
+            .clicked();
+        if create_clicked || pw_sub {
             let uname = state.new_user_name.text().trim().to_string();
             let pw = state.new_user_pass.text().to_string();
             if !uname.is_empty() && pw.len() >= 8 {
@@ -612,71 +687,173 @@ pub fn render_admin_users_view(
     .bg(p.surface)
     .bd(1.0, p.border)
     .r(6.0)
-    .align_center();
+    .align_center()
+    .wrap();
 
     for u in &snap.admin_users {
-        ui.row(|ui| {
-            ui.col(|ui| {
-                ui.row(|ui| {
-                    ui.txt(&u.username).sz(13.0).bold().fg(p.text);
-                    ui.txt(if u.role == UserRole::Admin {
-                        "Admin"
-                    } else {
-                        "User"
+        ui.col(|ui| {
+            ui.row(|ui| {
+                ui.col(|ui| {
+                    ui.row(|ui| {
+                        ui.txt(&u.username).sz(13.0).bold().fg(p.text);
+                        ui.txt(if u.role == UserRole::Admin {
+                            "Admin"
+                        } else {
+                            "User"
+                        })
+                        .sz(11.0)
+                        .fg(p.accent);
+                        if u.disabled {
+                            ui.txt("Disabled").sz(11.0).fg(p.err_red);
+                        }
                     })
-                    .sz(11.0)
-                    .fg(p.accent);
-                    if u.disabled {
-                        ui.txt("Disabled").sz(11.0).fg(p.err_red);
-                    }
+                    .gap(8.0);
+                    ui.txt(&format!("ID: {}", u.id))
+                        .sz(11.5)
+                        .fg(p.muted);
                 })
-                .gap(8.0);
-                ui.txt(&format!("ID: {}", u.id))
-                    .sz(11.5)
-                    .fg(p.muted);
-            })
-            .gap(2.0);
+                .gap(2.0);
 
-            if u.id != snap.user_id {
+                if u.id != snap.user_id {
+                    ui.row(|ui| {
+                        if ui
+                            .btn("Reset Password")
+                            .sz(11.0)
+                            .px(8.0)
+                            .py(4.0)
+                            .bg(p.surface_alt)
+                            .bd(1.0, p.border)
+                            .fg(p.text)
+                            .clicked()
+                        {
+                            if state.reset_pw_user.as_deref() == Some(u.id.as_str()) {
+                                state.reset_pw_user = None;
+                            } else {
+                                state.reset_pw_user = Some(u.id.clone());
+                                state.reset_pw_input.set_text("");
+                            }
+                        }
+                        if ui
+                            .btn(if u.disabled { "Enable" } else { "Disable" })
+                            .sz(11.0)
+                            .px(8.0)
+                            .py(4.0)
+                            .bg(p.surface_alt)
+                            .bd(1.0, p.border)
+                            .fg(p.text)
+                            .clicked()
+                        {
+                            sync.send(SyncCommand::AdminSetUserDisabled {
+                                user_id: u.id.clone(),
+                                disabled: !u.disabled,
+                            });
+                        }
+                        let confirming =
+                            state.confirm_delete_user.as_deref() == Some(u.id.as_str());
+                        if confirming {
+                            if ui
+                                .btn("Confirm Delete")
+                                .sz(11.0)
+                                .px(8.0)
+                                .py(4.0)
+                                .bg(p.err_red)
+                                .fg(p.text)
+                                .clicked()
+                            {
+                                state.confirm_delete_user = None;
+                                sync.send(SyncCommand::AdminDeleteUser(u.id.clone()));
+                            }
+                            if ui
+                                .btn("Cancel")
+                                .sz(11.0)
+                                .px(8.0)
+                                .py(4.0)
+                                .bg(p.surface_alt)
+                                .bd(1.0, p.border)
+                                .fg(p.muted)
+                                .clicked()
+                            {
+                                state.confirm_delete_user = None;
+                            }
+                        } else if ui
+                            .btn("Delete")
+                            .sz(11.0)
+                            .px(8.0)
+                            .py(4.0)
+                            .bg(p.surface_alt)
+                            .bd(1.0, p.err_red)
+                            .fg(p.err_red)
+                            .clicked()
+                        {
+                            state.confirm_delete_user = Some(u.id.clone());
+                        }
+                    })
+                    .gap(6.0);
+                }
+            })
+            .w_frac(1.0)
+            .justify_between()
+            .align_center();
+
+            if state.reset_pw_user.as_deref() == Some(u.id.as_str()) {
                 ui.row(|ui| {
+                    let sub = ui
+                        .password_input("admin_reset_pw", &mut state.reset_pw_input)
+                        .placeholder("New password (min 8 chars)")
+                        .submit_on_enter()
+                        .w(220.0)
+                        .bg(p.bg)
+                        .bd(1.0, p.border)
+                        .px(8.0)
+                        .py(4.0)
+                        .submitted();
+                    let save = ui
+                        .btn("Save Password")
+                        .sz(11.0)
+                        .px(9.0)
+                        .py(4.0)
+                        .bg(p.accent)
+                        .fg(p.bg)
+                        .clicked();
+                    if save || sub {
+                        let pw = state.reset_pw_input.text().to_string();
+                        if pw.len() >= 8 {
+                            sync.send(SyncCommand::AdminResetPassword {
+                                user_id: u.id.clone(),
+                                new_password: pw,
+                            });
+                            state.reset_pw_user = None;
+                            state.reset_pw_input.set_text("");
+                        } else {
+                            state.local_feedback =
+                                Some("New password must be at least 8 characters".to_string());
+                        }
+                    }
                     if ui
-                        .btn(if u.disabled { "Enable" } else { "Disable" })
+                        .btn("Cancel")
                         .sz(11.0)
                         .px(8.0)
                         .py(4.0)
                         .bg(p.surface_alt)
                         .bd(1.0, p.border)
-                        .fg(p.text)
+                        .fg(p.muted)
                         .clicked()
                     {
-                        sync.send(SyncCommand::AdminSetUserDisabled {
-                            user_id: u.id.clone(),
-                            disabled: !u.disabled,
-                        });
-                    }
-                    if ui
-                        .btn("Delete")
-                        .sz(11.0)
-                        .px(8.0)
-                        .py(4.0)
-                        .bg(p.surface_alt)
-                        .bd(1.0, p.err_red)
-                        .fg(p.err_red)
-                        .clicked()
-                    {
-                        sync.send(SyncCommand::AdminDeleteUser(u.id.clone()));
+                        state.reset_pw_user = None;
+                        state.reset_pw_input.set_text("");
                     }
                 })
-                .gap(6.0);
+                .w_frac(1.0)
+                .gap(6.0)
+                .align_center();
             }
         })
         .w_frac(1.0)
         .p(12.0)
+        .gap(8.0)
         .bg(p.surface)
         .bd(1.0, p.border)
-        .r(6.0)
-        .justify_between()
-        .align_center();
+        .r(6.0);
     }
 }
 

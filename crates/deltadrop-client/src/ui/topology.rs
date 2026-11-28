@@ -243,34 +243,6 @@ pub fn render_topology_canvas(
     let vp_resp = ui
         .viewport("topology_canvas", |canvas, _scene| {
             canvas.shader(0xDD_7090_0001, TOPOLOGY_FRAG_GLSL, &uniforms);
-
-            let [w, h] = canvas.size();
-            if w > 1.0 && h > 1.0 {
-                let relay_pt = [w * 0.5, h * 0.46];
-                let local_pt = [w * 0.5, h * 0.82];
-                canvas.line(local_pt, relay_pt, 1.0, p.border);
-                for hit in hits.iter().skip(2) {
-                    let pt = [w * hit.nx, h * hit.ny];
-                    let col = if hit.online {
-                        p.ok_green
-                    } else {
-                        p.offline_slate
-                    };
-                    canvas.line(pt, relay_pt, 1.0, p.border);
-                    canvas.circle_stroke(pt, 8.0, 1.5, col);
-                }
-                canvas.circle_stroke(
-                    relay_pt,
-                    11.0,
-                    1.5,
-                    if snap.relay_connected {
-                        p.ok_green
-                    } else {
-                        p.warn_amber
-                    },
-                );
-                canvas.circle_stroke(local_pt, 9.0, 1.5, p.ok_green);
-            }
         })
         .w_frac(1.0)
         .h(220.0)
@@ -280,12 +252,23 @@ pub fn render_topology_canvas(
 
     state.last_rect = vp_resp.prev_rect();
 
-    if let Some(ref hid) = state.hovered_node {
-        if let Some(hit) = hits.iter().find(|h| &h.id == hid) {
-            let status = if hit.online { "Online" } else { "Offline" };
-            ui.txt(&format!("{}  -  {}", hit.label, status))
-                .sz(11.5)
-                .fg(p.muted);
+    // Always render compact node legend below canvas; highlight hovered node if any.
+    ui.row(|ui| {
+        for hit in &hits {
+            let is_hov = state.hovered_node.as_deref() == Some(hit.id.as_str());
+            let status_col = if hit.online { p.ok_green } else { p.muted };
+            let status_txt = if hit.online { "Online" } else { "Offline" };
+            ui.txt(&format!("{} ({})", hit.label, status_txt))
+                .sz(11.0)
+                .px(7.0)
+                .py(2.0)
+                .bg(if is_hov { p.surface_alt } else { p.bg })
+                .bd(1.0, if is_hov { p.accent } else { p.border })
+                .r(3.0)
+                .fg(status_col);
         }
-    }
+    })
+    .w_frac(1.0)
+    .gap(6.0)
+    .wrap();
 }

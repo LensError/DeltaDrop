@@ -8,13 +8,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use deltadrop_common::UserRole;
-use lumenic::{
-    App, CsdAction, DialogHandle, TextEditState, TextureId, TrayConfig, TrayEvent, UiContext,
-};
+use lumenic::{App, CsdAction, DialogHandle, TextEditState, TrayConfig, TrayEvent, UiContext};
 
 use crate::config::{resolve_safe_share_target, ClientConfig};
-use crate::ignore_rules::detect_project_ignore_patterns;
 use crate::sync::{RemoteSharePreview, SyncCommand, SyncHandle};
+use crate::updater;
 use theme::{dark_theme, Palette};
 
 const LOGO_PNG: &[u8] = include_bytes!("../../assets/logo.png");
@@ -25,16 +23,21 @@ pub struct AssignModalState {
     pub file_count: usize,
     pub total_bytes: u64,
     pub target_path: TextEditState,
+    pub cached_path: String,
+    pub cached_validation: Result<(), String>,
 }
 
 impl AssignModalState {
     pub fn from_preview(preview: &RemoteSharePreview) -> Self {
+        let initial = preview.suggested_path.to_string_lossy().to_string();
         Self {
             share_id: preview.share_id.clone(),
             share_name: preview.name.clone(),
             file_count: preview.file_count,
             total_bytes: preview.total_bytes,
-            target_path: TextEditState::with_text(&preview.suggested_path.to_string_lossy()),
+            target_path: TextEditState::with_text(&initial),
+            cached_path: String::new(),
+            cached_validation: Ok(()),
         }
     }
 }
@@ -67,7 +70,6 @@ impl IgnoreEditorState {
 
 pub struct UiState {
     pub start_minimized: bool,
-    pub logo_tex: Option<TextureId>,
     pub active_tab: usize,
     pub relay_url: TextEditState,
     pub username: TextEditState,
@@ -81,6 +83,10 @@ pub struct UiState {
     pub assign_modal: Option<AssignModalState>,
     pub ignore_editor: Option<IgnoreEditorState>,
     pub confirm_delete_share: Option<String>,
+    pub confirm_delete_device: Option<String>,
+    pub confirm_delete_user: Option<String>,
+    pub reset_pw_user: Option<String>,
+    pub reset_pw_input: TextEditState,
     pub add_folder_picker: Option<DialogHandle>,
     pub assign_browse_picker: Option<DialogHandle>,
     pub default_root_picker: Option<DialogHandle>,
@@ -100,7 +106,6 @@ impl UiState {
         let first_run = cfg.session_token.is_empty();
         Self {
             start_minimized: start_minimized && !first_run,
-            logo_tex: None,
             active_tab: 0,
             relay_url: TextEditState::with_text(&cfg.relay_url),
             username: TextEditState::with_text(&cfg.username),
@@ -114,6 +119,10 @@ impl UiState {
             assign_modal: None,
             ignore_editor: None,
             confirm_delete_share: None,
+            confirm_delete_device: None,
+            confirm_delete_user: None,
+            reset_pw_user: None,
+            reset_pw_input: TextEditState::new(),
             add_folder_picker: None,
             assign_browse_picker: None,
             default_root_picker: None,
@@ -124,13 +133,17 @@ impl UiState {
             focus_requested,
         }
     }
+
+    fn clear_confirmations(&mut self) {
+        self.confirm_delete_share = None;
+        self.confirm_delete_device = None;
+        self.confirm_delete_user = None;
+        self.reset_pw_user = None;
+        self.reset_pw_input.set_text("");
+    }
 }
 
 pub fn render_ui(ui: &mut UiContext, app: &mut App, sync: &SyncHandle, state: &mut UiState) {
-    if state.logo_tex.is_none() {
-        state.logo_tex = app.create_texture_png(LOGO_PNG).ok();
-    }
-
     if !app.has_tray_icon() {
         app.set_tray_icon(
             TrayConfig::new()
@@ -177,15 +190,14 @@ pub fn render_ui(ui: &mut UiContext, app: &mut App, sync: &SyncHandle, state: &m
         app.focus_window();
     }
 
-    // Poll file dialogs
+    // Poll file dialogs (ignore-pattern detection runs on the sync thread).
     if let Some(dlg) = state.add_folder_picker.take() {
         if let Some(res) = dlg.poll() {
             if let Some(path) = res {
-                let pats = detect_project_ignore_patterns(&path);
                 sync.send(SyncCommand::PublishLocalFolder {
                     local_path: path,
                     custom_name: None,
-                    ignore_patterns: pats,
+                    ignore_patterns: Vec::new(),
                 });
             }
         } else {
@@ -199,6 +211,7 @@ pub fn render_ui(ui: &mut UiContext, app: &mut App, sync: &SyncHandle, state: &m
                 if let Some(ref mut modal) = state.assign_modal {
                     let safe_target = resolve_safe_share_target(&picked, &modal.share_name);
                     modal.target_path.set_text(&safe_target.to_string_lossy());
+                    modal.cached_path.clear();
                 }
             }
         } else {
@@ -219,6 +232,16 @@ pub fn render_ui(ui: &mut UiContext, app: &mut App, sync: &SyncHandle, state: &m
     ui.set_theme(dark_theme());
     let p = Palette::default();
     let snap = sync.snapshot();
+
+    // Auto-restart cleanly when a server-newer auto-update has been staged and verified.
+    if snap.auto_restart_for_update {
+        sync.send(SyncCommand::Shutdown);
+        if updater::restart_self().is_ok() {
+            app.remove_tray_icon();
+            app.request_exit();
+            return;
+        }
+    }
 
     ui.col(|ui| {
         // Custom CSD Header Bar
@@ -283,6 +306,7 @@ pub fn render_ui(ui: &mut UiContext, app: &mut App, sync: &SyncHandle, state: &m
                         .clicked()
                     {
                         state.active_tab = idx;
+                        state.clear_confirmations();
                         if idx == 1 {
                             sync.send(SyncCommand::RefreshDevices);
                         } else if idx == 5 {
@@ -304,6 +328,7 @@ pub fn render_ui(ui: &mut UiContext, app: &mut App, sync: &SyncHandle, state: &m
                     .px(12.0)
                     .py(5.0)
                     .bg(p.accent)
+                    .bd(1.0, p.accent)
                     .fg(p.bg)
                     .clicked()
                 {
@@ -315,7 +340,7 @@ pub fn render_ui(ui: &mut UiContext, app: &mut App, sync: &SyncHandle, state: &m
                     } else {
                         "Pause All"
                     })
-                    .sz(11.5)
+                    .sz(12.0)
                     .px(10.0)
                     .py(5.0)
                     .bg(p.surface_alt)
@@ -326,7 +351,8 @@ pub fn render_ui(ui: &mut UiContext, app: &mut App, sync: &SyncHandle, state: &m
                     sync.send(SyncCommand::ToggleGlobalPause);
                 }
             })
-            .gap(6.0);
+            .gap(6.0)
+            .align_center();
         })
         .w_frac(1.0)
         .px(16.0)
@@ -336,32 +362,82 @@ pub fn render_ui(ui: &mut UiContext, app: &mut App, sync: &SyncHandle, state: &m
         .justify_between()
         .align_center();
 
-        // Notice / Error banner
+        // Error / Local Feedback / Notice banner with dismiss button
         if let Some(ref err) = snap.last_error {
             ui.row(|ui| {
                 ui.txt(err).sz(12.0).fg(p.err_red);
+                if ui
+                    .btn("Dismiss")
+                    .sz(10.5)
+                    .px(8.0)
+                    .py(2.0)
+                    .bg(p.bg)
+                    .bd(1.0, p.border)
+                    .fg(p.muted)
+                    .clicked()
+                {
+                    sync.send(SyncCommand::ClearError);
+                }
             })
             .w_frac(1.0)
             .px(16.0)
             .py(6.0)
-            .bg(p.surface_alt);
-        } else if let Some(ref msg) = state.local_feedback {
+            .bg(p.surface_alt)
+            .justify_between()
+            .align_center();
+        } else if let Some(ref msg) = state.local_feedback.clone() {
             ui.row(|ui| {
                 ui.txt(msg).sz(12.0).fg(p.warn_amber);
+                if ui
+                    .btn("Dismiss")
+                    .sz(10.5)
+                    .px(8.0)
+                    .py(2.0)
+                    .bg(p.bg)
+                    .bd(1.0, p.border)
+                    .fg(p.muted)
+                    .clicked()
+                {
+                    state.local_feedback = None;
+                }
             })
             .w_frac(1.0)
             .px(16.0)
             .py(6.0)
-            .bg(p.surface_alt);
+            .bg(p.surface_alt)
+            .justify_between()
+            .align_center();
+        } else if let Some(ref notice) = snap.last_notice {
+            ui.row(|ui| {
+                ui.txt(notice).sz(12.0).fg(p.ok_green);
+                if ui
+                    .btn("Dismiss")
+                    .sz(10.5)
+                    .px(8.0)
+                    .py(2.0)
+                    .bg(p.bg)
+                    .bd(1.0, p.border)
+                    .fg(p.muted)
+                    .clicked()
+                {
+                    sync.send(SyncCommand::ClearNotice);
+                }
+            })
+            .w_frac(1.0)
+            .px(16.0)
+            .py(6.0)
+            .bg(p.surface_alt)
+            .justify_between()
+            .align_center();
         }
 
-        // Scrollable Main Content
+        // Scrollable Main Content (flex-grow to fill remaining height without clipping bottom)
         ui.scroll("main_scroll", |ui| {
             ui.col(|ui| match state.active_tab {
                 0 => dashboard::render_folders_view(ui, app, &snap, state, sync),
                 1 => views::render_devices_view(ui, &snap, state, sync),
                 2 => views::render_conflicts_view(ui, &snap, sync),
-                3 => views::render_activity_view(ui, &snap),
+                3 => views::render_activity_view(ui, &snap, sync),
                 4 => views::render_settings_view(ui, app, &snap, state, sync),
                 5 => views::render_admin_users_view(ui, &snap, state, sync),
                 _ => dashboard::render_folders_view(ui, app, &snap, state, sync),
@@ -371,7 +447,7 @@ pub fn render_ui(ui: &mut UiContext, app: &mut App, sync: &SyncHandle, state: &m
             .gap(12.0);
         })
         .w_frac(1.0)
-        .h_frac(1.0);
+        .grow(1.0);
     })
     .w_frac(1.0)
     .h_frac(1.0)

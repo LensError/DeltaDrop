@@ -15,12 +15,22 @@ pub struct BaselineEntry {
     pub deleted: bool,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ShareBaselineMeta {
+    pub empty_dirs: Vec<String>,
+    pub ignore_patterns: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SharedBaselineFile {
     pub share_id: String,
     pub synced_version: u64,
     pub last_sync_ms: i64,
     pub entries: HashMap<String, BaselineEntry>,
+    #[serde(default)]
+    pub empty_dirs: Vec<String>,
+    #[serde(default)]
+    pub ignore_patterns: Vec<String>,
 }
 
 pub fn write_hidden_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
@@ -94,10 +104,16 @@ impl LocalStateDb {
             "
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
+            PRAGMA busy_timeout = 5000;
             CREATE TABLE IF NOT EXISTS share_state (
                 share_id TEXT PRIMARY KEY,
                 synced_version INTEGER NOT NULL,
                 last_sync_ms INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS share_meta (
+                share_id TEXT PRIMARY KEY,
+                empty_dirs_json TEXT NOT NULL,
+                ignore_patterns_json TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS baseline_files (
                 share_id TEXT NOT NULL,
@@ -147,6 +163,38 @@ impl LocalStateDb {
                 synced_version = excluded.synced_version,
                 last_sync_ms = excluded.last_sync_ms",
             params![share_id, version as i64, now_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_share_meta(&self, share_id: &str) -> anyhow::Result<ShareBaselineMeta> {
+        let row: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT empty_dirs_json, ignore_patterns_json FROM share_meta WHERE share_id = ?1",
+                params![share_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((dirs_json, pats_json)) = row else {
+            return Ok(ShareBaselineMeta::default());
+        };
+        Ok(ShareBaselineMeta {
+            empty_dirs: serde_json::from_str(&dirs_json).unwrap_or_default(),
+            ignore_patterns: serde_json::from_str(&pats_json).unwrap_or_default(),
+        })
+    }
+
+    pub fn set_share_meta(&self, share_id: &str, meta: &ShareBaselineMeta) -> anyhow::Result<()> {
+        let dirs_json = serde_json::to_string(&meta.empty_dirs)?;
+        let pats_json = serde_json::to_string(&meta.ignore_patterns)?;
+        self.conn.execute(
+            "INSERT INTO share_meta (share_id, empty_dirs_json, ignore_patterns_json)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(share_id) DO UPDATE SET
+                empty_dirs_json = excluded.empty_dirs_json,
+                ignore_patterns_json = excluded.ignore_patterns_json",
+            params![share_id, dirs_json, pats_json],
         )?;
         Ok(())
     }
@@ -208,6 +256,10 @@ impl LocalStateDb {
     pub fn remove_share(&self, share_id: &str) -> anyhow::Result<()> {
         self.conn.execute(
             "DELETE FROM share_state WHERE share_id = ?1",
+            params![share_id],
+        )?;
+        self.conn.execute(
+            "DELETE FROM share_meta WHERE share_id = ?1",
             params![share_id],
         )?;
         self.conn.execute(

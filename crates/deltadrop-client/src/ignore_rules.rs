@@ -90,36 +90,70 @@ pub const IGNORE_PRESETS: &[IgnorePreset] = &[
 
 pub struct IgnoreFilter {
     root: std::path::PathBuf,
-    matcher: Gitignore,
+    safety_matcher: Gitignore,
+    user_matcher: Gitignore,
 }
 
 impl IgnoreFilter {
     pub fn from_patterns(root: &Path, patterns: &[String]) -> Self {
-        let mut builder = GitignoreBuilder::new(root);
+        let mut safety_builder = GitignoreBuilder::new(root);
         for pat in INTERNAL_SAFETY_PATTERNS {
-            let _ = builder.add_line(None, pat);
+            let _ = safety_builder.add_line(None, pat);
         }
+        let safety_matcher = safety_builder
+            .build()
+            .unwrap_or_else(|_| Gitignore::empty());
+
+        // Validate each user pattern independently so one malformed glob never disables other rules.
+        let mut user_builder = GitignoreBuilder::new(root);
         for pat in patterns {
             let trimmed = pat.trim();
-            if !trimmed.is_empty() && !trimmed.starts_with('#') {
-                let _ = builder.add_line(None, trimmed);
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let mut probe = GitignoreBuilder::new(root);
+            if probe.add_line(None, trimmed).is_ok() && probe.build().is_ok() {
+                let _ = user_builder.add_line(None, trimmed);
             }
         }
         let ignore_file = root.join(".deltadropignore");
         if ignore_file.is_file() {
-            let _ = builder.add(ignore_file);
+            if let Ok(raw) = std::fs::read_to_string(&ignore_file) {
+                for line in raw.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() || trimmed.starts_with('#') {
+                        continue;
+                    }
+                    let mut probe = GitignoreBuilder::new(root);
+                    if probe.add_line(None, trimmed).is_ok() && probe.build().is_ok() {
+                        let _ = user_builder.add_line(None, trimmed);
+                    }
+                }
+            }
         }
-        let matcher = builder.build().unwrap_or_else(|_| Gitignore::empty());
+        let user_matcher = user_builder
+            .build()
+            .unwrap_or_else(|_| Gitignore::empty());
+
         Self {
             root: root.to_path_buf(),
-            matcher,
+            safety_matcher,
+            user_matcher,
         }
     }
 
     pub fn should_sync(&self, rel_path: &str, is_dir: bool) -> bool {
         let check_path = self.root.join(rel_path);
+        // Safety patterns always take precedence and cannot be negated by user rules.
+        if self
+            .safety_matcher
+            .matched_path_or_any_parents(&check_path, is_dir)
+            .is_ignore()
+        {
+            return false;
+        }
         !self
-            .matcher
+            .user_matcher
             .matched_path_or_any_parents(&check_path, is_dir)
             .is_ignore()
     }
@@ -148,7 +182,6 @@ pub fn detect_project_ignore_patterns(dir: &Path) -> Vec<String> {
         }
     };
 
-    // Always include OS junk on any folder; add .git if present
     push_preset("Git / OS Junk");
     if dir.join("Cargo.toml").is_file() {
         push_preset("Rust");
@@ -209,7 +242,12 @@ pub fn write_ignore_file(root: &Path, patterns: &[String]) -> std::io::Result<()
     }
     let mut body = clean.join("\n");
     body.push('\n');
-    std::fs::write(&ignore_path, body)
+    let tmp_path = root.join(".deltadropignore.tmp");
+    std::fs::write(&tmp_path, body)?;
+    if ignore_path.exists() {
+        let _ = std::fs::remove_file(&ignore_path);
+    }
+    std::fs::rename(&tmp_path, &ignore_path)
 }
 
 #[cfg(test)]
@@ -231,5 +269,15 @@ mod tests {
         assert!(!filter.should_sync("foo.sync-conflict-pc-123.cs", false));
         assert!(filter.should_sync("Assets/Scripts/Player.cs", false));
         assert!(filter.should_sync("src/main.rs", false));
+    }
+
+    #[test]
+    fn user_negation_cannot_override_safety_patterns() {
+        let dir = tempfile::tempdir().unwrap();
+        let pats = vec!["!*.json".to_string(), "[invalid-glob".to_string(), "*.log".to_string()];
+        let filter = IgnoreFilter::from_patterns(dir.path(), &pats);
+        assert!(!filter.should_sync(".deltadrop-baseline.json", false));
+        assert!(!filter.should_sync("app.log", false));
+        assert!(filter.should_sync("data.json", false));
     }
 }
